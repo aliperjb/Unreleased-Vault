@@ -685,14 +685,27 @@ class NoSplash:
 
 
 def main():
-    try:
-        splash = Splash()
-    except Exception as exc:
-        print("no splash:", exc)
+    # SCV_SERVER_ONLY=1 runs the server and nothing else: no loading window, no app
+    # window, no background updates. It is how an automated build checks that the
+    # packaged app works on a machine with nobody logged in, where anything that
+    # tries to draw on screen would hang or fail.
+    headless = os.environ.get("SCV_SERVER_ONLY") == "1"
+    if headless:
+        print("server-only mode")
         splash = NoSplash()
+    else:
+        try:
+            splash = Splash()
+        except Exception as exc:
+            print("no splash:", exc)
+            splash = NoSplash()
     result = splash.mainloop()
     if result is None:  # user closed after an error
         return
+    if headless:
+        print("server-only mode: the server is up. Waiting until stopped.")
+        while True:
+            time.sleep(5)
     proc = open_window()
     if result == "running":  # another copy already serves the app; it handles shutdown
         return
