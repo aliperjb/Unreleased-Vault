@@ -1,0 +1,134 @@
+Automatic Mac builds - setup
+============================
+
+A Mac app can only be built on a Mac. This hands that job to GitHub, which
+runs real Mac hardware. You press a button, it builds the .dmg, and it lands
+on a download page. No Mac needed, ever.
+
+You have GitHub Desktop installed already, so steps 1-3 are point-and-click.
+Set aside fifteen minutes. Do it once.
+
+
+STEP 1 - A GITHUB ACCOUNT
+-------------------------
+If you have none, make one at github.com. Free is fine.
+Then open GitHub Desktop and sign in: File -> Options -> Accounts -> Sign in.
+
+
+STEP 2 - PUT THE APP FOLDER ON GITHUB
+-------------------------------------
+In GitHub Desktop:
+
+  1. File -> Add local repository
+  2. Choose THIS folder - the one holding app.py:
+        C:\Users\perti\OneDrive\Desktop\Unreleased-Vault\Unreleased Vault
+  3. It will say the folder is not a git repository and offer to create one.
+     Click "create a repository".
+  4. Name: unreleased-vault     Leave the rest as it is. Click Create.
+  5. It lists the files it is about to add. Check that node_modules,
+     wrangler.jsonc and anything with a password or key in it are NOT there.
+     The .gitignore in this folder should already keep them out.
+  6. Type a summary like "Unreleased Vault 4.36" and click Commit to main.
+  7. Click "Publish repository" at the top.
+     Tick "Keep this code private" if you want it private. Either works.
+
+WHY THIS FOLDER AND NOT THE ONE ABOVE IT: the folder above holds the
+Cloudflare and payment files. Those have no part in the build and should not
+go into a repository.
+
+
+STEP 3 - ADD THE BUILD INSTRUCTIONS
+-----------------------------------
+This file has to live in a folder called ".github", and Windows Explorer makes
+folders starting with a dot awkward. Doing it on github.com is easier:
+
+  1. Go to your repository on github.com
+  2. Click the Actions tab
+  3. Click "set up a workflow yourself"
+  4. Delete everything in the editor
+  5. Paste the entire contents of build-mac.yml (the file Claude sent you)
+  6. Rename the file at the top from main.yml to build-mac.yml
+  7. Click "Commit changes" -> Commit directly to main
+
+GitHub reads it automatically. Nothing to switch on.
+
+
+STEP 4 - RUN YOUR FIRST BUILD
+-----------------------------
+  1. Actions tab
+  2. "Build Mac app" on the left
+  3. "Run workflow" on the right -> Run workflow
+
+Five to ten minutes. Then:
+
+  GREEN TICK - it built AND it started up correctly. Click into the run; the
+  disk images are at the bottom under Artifacts.
+
+  RED CROSS - click the run, then the step with the red mark. The last few
+  lines of red text say what went wrong. Send them to Claude.
+
+The build does more than compile. After building, it launches the finished app
+on that Mac and checks it answers with the right version number, then shuts it
+down. So a green tick means the app genuinely starts on Apple hardware - not
+just that a file came out. If Python or a data file did not pack correctly,
+that step catches it before anyone downloads anything.
+
+
+STEP 5 - A RELEASE PEOPLE CAN DOWNLOAD
+--------------------------------------
+Artifacts from step 4 expire after 30 days and need a login. A release is
+permanent and public. To make one, you tag a version.
+
+In GitHub Desktop: History tab -> right-click your latest commit ->
+"Create tag" -> type  v4.36  -> then Push origin.
+
+That runs the build again and publishes the disk images on your Releases page.
+The address stays the same for every future version:
+
+  https://github.com/YOURNAME/unreleased-vault/releases/latest/download/Unreleased-Vault-4.36-apple-silicon.dmg
+
+Paste that into the LINKS block at the bottom of the website's index.html and
+the Mac button works.
+
+
+EVERY TIME AFTER THAT
+---------------------
+  1. Change whatever you want, and bump VERSION at the top of app.py
+  2. GitHub Desktop: write a summary, Commit to main, Push origin
+  3. Create a tag for the new version and push it
+
+New disk images appear on the Releases page minutes later.
+
+
+WHAT IT COSTS
+-------------
+Public repository: free.
+Private repository: 2,000 free minutes a month, but Mac machines count ten
+times over, so a ten-minute build spends about 100. Around twenty builds a
+month. Plenty unless you tag constantly.
+
+
+TWO FILES, TWO KINDS OF MAC
+---------------------------
+A Mac build only runs on the chip it was compiled for, so it builds both:
+
+  Unreleased-Vault-<version>-apple-silicon.dmg   M1 and later
+  Unreleased-Vault-<version>-intel.dmg           older Intel Macs
+
+GitHub is retiring its Intel machines over time. If that half ever fails the
+Apple Silicon build still ships - one failure does not block the release.
+Nearly every Mac sold since 2020 is Apple Silicon.
+
+
+WHAT THIS STILL DOES NOT DO
+---------------------------
+It does not update the app for people who already installed it. It makes files
+and puts them on a page; someone still has to go and get them. Making the app
+update itself is a separate job, and it needs this releases page to exist
+first.
+
+It does not remove the "unidentified developer" prompt on first launch. That
+needs an Apple Developer certificate at 99 USD a year.
+
+It cannot prove the app WINDOW opens, only that the app starts and serves.
+The first person to open it confirms the rest.

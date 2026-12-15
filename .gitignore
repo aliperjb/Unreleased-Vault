@@ -1,0 +1,39 @@
+# Build output
+Mac App Build/output/
+Windows App Build/build-work/
+Windows App Build/*.exe
+build/
+dist/
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+
+# Node (only if any ever lands here)
+node_modules/
+
+# Secrets - never commit these
+.env
+.env.*
+*.pem
+*.p12
+*.cer
+*.mobileprovision
+wrangler.jsonc
+.wrangler/
+.dev.vars
+
+# Local settings and caches
+.soundcloud_vault.json
+.soundcloud_vault.log
+.unreleased_vault_*
+source_path.txt
+built_version.txt
+
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
