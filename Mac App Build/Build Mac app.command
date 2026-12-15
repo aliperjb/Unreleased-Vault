@@ -63,7 +63,7 @@ fi
 VPY="$VENV/bin/python"
 say "  Fetching build tools (this can take a few minutes the first time)..."
 "$VPY" -m pip install -q --upgrade pip wheel >/dev/null 2>&1
-"$VPY" -m pip install -q --upgrade pyinstaller yt-dlp imageio-ffmpeg || die "Couldn't download the build tools. Check your internet connection."
+"$VPY" -m pip install -q --upgrade pyinstaller yt-dlp imageio-ffmpeg numpy || die "Couldn't download the build tools. Check your internet connection."
 
 # --- the icon -------------------------------------------------------------
 ICON="$SRC/icon_vault.icns"
@@ -76,13 +76,21 @@ VER="$(sed -n 's/^VERSION = "\(.*\)"/\1/p' "$SRC/app.py" | head -1)"
 say "  Building version ${VER:-?} ..."
 
 rm -rf "$WORK/build" "$WORK/dist"
+# The launcher is the entry point, but it loads app/vault/deepsearch/dupes at run
+# time, so PyInstaller never sees THEIR imports and leaves out what only they use
+# (difflib, heapq, http.server and a dozen more). Putting the source folder on the
+# analysis path and naming the four modules makes PyInstaller follow their imports
+# properly, so the list stays correct by itself as the code changes.
 ARGS=(
   --noconfirm --clean --windowed --onedir
   --name "$APPNAME"
   --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK"
   --osx-bundle-identifier "app.unreleasedvault"
+  --paths "$SRC"
+  --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes
   --collect-all yt_dlp --collect-all imageio_ffmpeg
   --hidden-import tkinter --hidden-import ssl --hidden-import sqlite3
+  --hidden-import numpy
 )
 [ -n "$ICON" ] && ARGS+=(--icon "$ICON")
 for f in app.py vault.py deepsearch.py dupes.py index.html icon.png icon_small.png icon_vault.icns; do
