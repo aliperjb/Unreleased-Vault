@@ -1,0 +1,176 @@
+# Builds the Mac app on GitHub's own Macs and attaches the disk images to a Release.
+#
+#   Manual run:  Actions tab -> "Build Mac app" -> Run workflow
+#   On release:  git tag v4.36 && git push origin v4.36
+#
+# Two machines are used, because a build only runs on the chip it was made for:
+#   macos-15        Apple Silicon (M1 and later)
+#   macos-15-intel  Intel        (older Macs - optional, see below)
+#
+# Do not use macos-13 or macos-12: both were retired and a job asking for one
+# waits for a machine that no longer exists, then gets cancelled.
+
+name: Build Mac app
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.runner }}
+    # Apple is winding Intel down, and GitHub follows. If that leg ever fails or its
+    # label disappears, it fails on its own and the Apple Silicon build still ships.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: apple-silicon
+            label: Apple Silicon
+            optional: false
+          - runner: macos-15-intel
+            arch: intel
+            label: Intel
+            optional: true
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read the version
+        id: ver
+        run: |
+          V=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' app.py | head -1)
+          echo "value=${V:-0.0}" >> "$GITHUB_OUTPUT"
+          echo "Building version ${V:-unknown}"
+
+      - name: Build the app
+        run: |
+          chmod +x "Mac App Build/Build Mac app.command"
+          "./Mac App Build/Build Mac app.command" quiet
+
+      - name: Check something actually came out
+        run: |
+          APP="Mac App Build/output/Unreleased Vault.app"
+          DMG="Mac App Build/output/Unreleased Vault.dmg"
+          [ -d "$APP" ] || { echo "::error::No .app was produced"; exit 1; }
+          [ -f "$DMG" ] || { echo "::error::No .dmg was produced"; exit 1; }
+          # it must at least be the right kind of binary for this machine
+          file "$APP/Contents/MacOS/Unreleased Vault" || true
+          mkdir -p out
+          cp "$DMG" "out/Unreleased-Vault-${{ steps.ver.outputs.value }}-${{ matrix.arch }}.dmg"
+          ls -lh out
+
+      - name: Start the built app and check it answers
+        # The real test: does the packaged bundle actually launch on Apple hardware?
+        # If Python, an import or a data file didn't pack correctly, it fails here -
+        # before anyone downloads it.
+        env:
+          SCV_HEARTBEAT: "30"
+        run: |
+          BIN="Mac App Build/output/Unreleased Vault.app/Contents/MacOS/Unreleased Vault"
+          [ -x "$BIN" ] || { echo "::error::The bundle has no runnable binary"; exit 1; }
+
+          rm -f "$HOME/.soundcloud_vault.log"
+          echo "Launching..."
+          "$BIN" > /tmp/stdout.log 2>&1 &
+          APP_PID=$!
+
+          # First launch fetches the YouTube helper and the downloader, so allow
+          # five minutes before calling it broken.
+          ok=""; gone=""
+          for i in $(seq 1 150); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8765/api/ping -o /tmp/ping.json 2>/dev/null; then
+              ok=1; echo "Answered after about $((i*2))s."; break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              gone="$((i*2))"; break
+            fi
+            [ $((i % 15)) -eq 0 ] && echo "  still waiting, $((i*2))s..."
+            sleep 2
+          done
+
+          echo "=============== the app's own log ==============="
+          # The launcher sends everything here, NOT to stdout.
+          cat "$HOME/.soundcloud_vault.log" 2>/dev/null || echo "(no log was written at all)"
+          echo "=============== its stdout ==============="
+          cat /tmp/stdout.log 2>/dev/null || true
+          echo "=============== still running? ==============="
+          ps -Ao pid,etime,comm | grep -i "unreleased" | grep -v grep || echo "(no process)"
+
+          kill "$APP_PID" 2>/dev/null || true
+          sleep 2
+          pkill -f "Unreleased Vault" 2>/dev/null || true
+
+          if [ -n "$gone" ]; then
+            echo "::error::The app quit by itself after ${gone}s - see its log above"
+            exit 1
+          fi
+          if [ -z "$ok" ]; then
+            echo "::error::The app ran for 5 minutes without serving on port 8765 - see its log above"
+            exit 1
+          fi
+          echo "--- it answered ---"; cat /tmp/ping.json; echo
+          grep -q '"version"' /tmp/ping.json \
+            || { echo "::error::Answered, but not with a version"; exit 1; }
+          echo "The packaged app starts and serves on ${{ matrix.label }}."
+
+      - name: Keep the disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.arch }}
+          path: out/*.dmg
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the release
+    needs: build
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect the disk images
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dmg-*
+          merge-multiple: true
+
+      - name: Make sure at least one build succeeded
+        run: |
+          ls -R dist
+          count=$(find dist -name '*.dmg' | wc -l)
+          [ "$count" -gt 0 ] || { echo "::error::Every Mac build failed - nothing to release"; exit 1; }
+          echo "Releasing $count disk image(s)"
+
+      - name: Attach them to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.dmg
+          generate_release_notes: true
+          body: |
+            ### Installing on a Mac
+
+            The app is not signed with an Apple certificate, so macOS asks once before it will open it.
+
+            1. Open the disk image and drag **Unreleased Vault** into Applications.
+            2. Open it. macOS refuses — that is expected. Dismiss the box.
+            3. **System Settings → Privacy & Security**, scroll to the bottom, click **Open Anyway**.
+
+            On macOS Sonoma and older you can right-click the app and choose **Open** instead.
+
+            Pick the download that matches the Mac: `apple-silicon` for M1 and later, `intel` for older Macs.
