@@ -14,8 +14,9 @@ name: Build Mac app
 
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
+    branches: ["main"]     # every push to main builds, so you can see it works
+    tags: ["v*"]           # tagging a version also publishes a Release
+  workflow_dispatch:       # or press Run workflow by hand
 
 permissions:
   contents: write
@@ -79,6 +80,7 @@ jobs:
         # before anyone downloads it.
         env:
           SCV_HEARTBEAT: "30"
+          SCV_SERVER_ONLY: "1"   # no loading window, no browser window - just the server
         run: |
           BIN="Mac App Build/output/Unreleased Vault.app/Contents/MacOS/Unreleased Vault"
           [ -x "$BIN" ] || { echo "::error::The bundle has no runnable binary"; exit 1; }
