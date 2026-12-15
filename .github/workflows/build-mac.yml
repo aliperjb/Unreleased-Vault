@@ -4,8 +4,11 @@
 #   On release:  git tag v4.36 && git push origin v4.36
 #
 # Two machines are used, because a build only runs on the chip it was made for:
-#   macos-15  Apple Silicon (M1 and later)
-#   macos-13  Intel          (older Macs - optional, see below)
+#   macos-15        Apple Silicon (M1 and later)
+#   macos-15-intel  Intel        (older Macs - optional, see below)
+#
+# Do not use macos-13 or macos-12: both were retired and a job asking for one
+# waits for a machine that no longer exists, then gets cancelled.
 
 name: Build Mac app
 
@@ -21,8 +24,8 @@ jobs:
   build:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
-    # The Intel runner is retired eventually. If it disappears, that leg fails on
-    # its own and the Apple Silicon build still ships.
+    # Apple is winding Intel down, and GitHub follows. If that leg ever fails or its
+    # label disappears, it fails on its own and the Apple Silicon build still ships.
     continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
@@ -32,7 +35,7 @@ jobs:
             arch: apple-silicon
             label: Apple Silicon
             optional: false
-          - runner: macos-13
+          - runner: macos-15-intel
             arch: intel
             label: Intel
             optional: true
@@ -75,35 +78,48 @@ jobs:
         # If Python, an import or a data file didn't pack correctly, it fails here -
         # before anyone downloads it.
         env:
-          SCV_HEARTBEAT: "20"
+          SCV_HEARTBEAT: "30"
         run: |
           BIN="Mac App Build/output/Unreleased Vault.app/Contents/MacOS/Unreleased Vault"
           [ -x "$BIN" ] || { echo "::error::The bundle has no runnable binary"; exit 1; }
 
+          rm -f "$HOME/.soundcloud_vault.log"
           echo "Launching..."
-          "$BIN" > /tmp/app.log 2>&1 &
+          "$BIN" > /tmp/stdout.log 2>&1 &
           APP_PID=$!
 
-          ok=""
-          for i in $(seq 1 45); do
+          # First launch fetches the YouTube helper and the downloader, so allow
+          # five minutes before calling it broken.
+          ok=""; gone=""
+          for i in $(seq 1 150); do
             if curl -fsS --max-time 3 http://127.0.0.1:8765/api/ping -o /tmp/ping.json 2>/dev/null; then
-              ok=1; break
+              ok=1; echo "Answered after about $((i*2))s."; break
             fi
             if ! kill -0 "$APP_PID" 2>/dev/null; then
-              echo "::error::The app exited on its own after $((i*2))s"
-              break
+              gone="$((i*2))"; break
             fi
+            [ $((i % 15)) -eq 0 ] && echo "  still waiting, $((i*2))s..."
             sleep 2
           done
 
-          echo "--- its log ---"; tail -40 /tmp/app.log || true
+          echo "=============== the app's own log ==============="
+          # The launcher sends everything here, NOT to stdout.
+          cat "$HOME/.soundcloud_vault.log" 2>/dev/null || echo "(no log was written at all)"
+          echo "=============== its stdout ==============="
+          cat /tmp/stdout.log 2>/dev/null || true
+          echo "=============== still running? ==============="
+          ps -Ao pid,etime,comm | grep -i "unreleased" | grep -v grep || echo "(no process)"
 
           kill "$APP_PID" 2>/dev/null || true
           sleep 2
           pkill -f "Unreleased Vault" 2>/dev/null || true
 
+          if [ -n "$gone" ]; then
+            echo "::error::The app quit by itself after ${gone}s - see its log above"
+            exit 1
+          fi
           if [ -z "$ok" ]; then
-            echo "::error::The app never answered on port 8765 - the build is broken"
+            echo "::error::The app ran for 5 minutes without serving on port 8765 - see its log above"
             exit 1
           fi
           echo "--- it answered ---"; cat /tmp/ping.json; echo
