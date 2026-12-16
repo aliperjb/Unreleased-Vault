@@ -384,6 +384,86 @@ Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden
 
 
 # ----------------------------------------------------------------------------- startup work
+FFMPEG_DIR = Path(os.environ.get("LOCALAPPDATA") or HOME) / "Unreleased Vault" / "ffmpeg"
+
+
+def ffmpeg_name():
+    return "ffmpeg.exe" if WIN else "ffmpeg"
+
+
+def find_ffmpeg():
+    """ffmpeg on PATH, in the app's own data folder, or inside an installed imageio_ffmpeg."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    ours = FFMPEG_DIR / ffmpeg_name()
+    if ours.is_file():
+        return str(ours)
+    try:  # a dev checkout may still have the pip package
+        import imageio_ffmpeg
+        got = Path(imageio_ffmpeg.get_ffmpeg_exe())
+        if got.is_file():
+            # Everything looks for a plain "ffmpeg", but the file is version-stamped. Link it
+            # rather than copying: a copy is another 100 MB of the very same bytes.
+            alias = got.with_name(ffmpeg_name())
+            if not alias.exists():
+                for make in (lambda: os.link(got, alias),
+                             lambda: alias.symlink_to(got),
+                             lambda: shutil.copy2(got, alias)):
+                    try:
+                        make()
+                        break
+                    except Exception:
+                        continue
+            return str(alias if alias.exists() else got)
+    except Exception:
+        pass
+    return None
+
+
+def fetch_ffmpeg():
+    """Download the official ffmpeg build from PyPI, checksum-verified, into the app's data
+    folder. Done once, on first run: bundling it would put 100 MB into every download."""
+    import zipfile, io, hashlib, platform
+    machine = platform.machine().lower()
+    if WIN:
+        want = lambda n: "win_amd64" in n
+    elif MAC:
+        want = (lambda n: "macosx" in n and "arm64" in n) if machine in ("arm64", "aarch64") \
+            else (lambda n: "macosx" in n and "x86_64" in n)
+    else:
+        want = (lambda n: "manylinux" in n and "aarch64" in n) if machine in ("arm64", "aarch64") \
+            else (lambda n: "manylinux" in n and "x86_64" in n)
+    try:
+        req = urllib.request.Request("https://pypi.org/pypi/imageio-ffmpeg/json",
+                                     headers={"User-Agent": "Unreleased Vault",
+                                              "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            meta = json.loads(r.read().decode("utf-8", "replace"))
+        wheel = next(f for f in meta["urls"]
+                     if f["filename"].endswith(".whl") and want(f["filename"]))
+        print(f"  getting the audio converter (ffmpeg, {wheel['size'] // 2**20} MB)…")
+        req = urllib.request.Request(wheel["url"], headers={"User-Agent": "Unreleased Vault"})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            data = r.read()
+        if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+            raise RuntimeError("download didn't match its checksum")
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            member = next(n for n in z.namelist()
+                          if n.replace("\\", "/").split("/")[-1].startswith("ffmpeg-"))
+            FFMPEG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = FFMPEG_DIR / (ffmpeg_name() + ".part")
+            tmp.write_bytes(z.read(member))
+            if not WIN:
+                tmp.chmod(0o755)
+            os.replace(tmp, FFMPEG_DIR / ffmpeg_name())
+        print("  audio converter ready")
+        return str(FFMPEG_DIR / ffmpeg_name())
+    except Exception as exc:
+        print("  couldn't get the audio converter:", exc)
+        return None
+
+
 def bootstrap(ui):
     """Runs in a worker thread. ui.step(text, pct) updates the loading screen."""
     info = running_info()
@@ -411,24 +491,15 @@ def bootstrap(ui):
             print("numpy install failed; Duplicates tab will ask to retry")
 
     ui.step("Checking audio converter…", 45)
-    if not shutil.which("ffmpeg") and not have("imageio_ffmpeg") and not FROZEN:
-        ui.step("Downloading the audio converter (≈30 MB)…\nFirst run only.", 50, busy=True)
-        if not pip_install("imageio-ffmpeg") or not have("imageio_ffmpeg"):
-            raise RuntimeError("Couldn't download the audio converter (ffmpeg). "
-                               "Check your connection and try again, or install it with:  winget install ffmpeg")
-    if not shutil.which("ffmpeg"):
-        try:  # make the bundled ffmpeg visible to everything (silence trimmer, tagging)
-            import imageio_ffmpeg
-            ff = Path(imageio_ffmpeg.get_ffmpeg_exe())
-            alias = ff.with_name("ffmpeg.exe" if WIN else "ffmpeg")
-            if not alias.exists():
-                try:
-                    shutil.copy2(ff, alias)
-                except Exception:
-                    pass
-            os.environ["PATH"] = str(ff.parent) + os.pathsep + os.environ.get("PATH", "")
-        except Exception as exc:
-            print("ffmpeg path setup:", exc)
+    ff = find_ffmpeg()
+    if not ff:
+        ui.step("Getting the audio converter…\nFirst run only, about a minute.", 50, busy=True)
+        ff = fetch_ffmpeg()
+    if ff:  # make it visible to everything (downloads, tagging, the silence trimmer)
+        os.environ["PATH"] = str(Path(ff).parent) + os.pathsep + os.environ.get("PATH", "")
+    else:
+        raise RuntimeError("Couldn't get the audio converter (ffmpeg). Check your internet "
+                           "connection and try again.")
 
     ui.step("Starting up…", 75)
     import app  # noqa: E402  (needs yt_dlp, so import after install)

@@ -117,7 +117,7 @@ def _use_system_certificates():
 
 _use_system_certificates()
 
-VERSION = "4.37"
+VERSION = "4.38"
 HOST, PORT = "127.0.0.1", int(os.environ.get("SCV_PORT", "8765"))
 CONFIG_PATH = Path.home() / ".soundcloud_vault.json"
 DEFAULT_FOLDER = str(Path.home() / "Music" / "Spotify Local Files")

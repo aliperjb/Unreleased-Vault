@@ -88,7 +88,7 @@ ARGS=(
   --osx-bundle-identifier "app.unreleasedvault"
   --paths "$SRC"
   --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes
-  --collect-all yt_dlp --collect-all imageio_ffmpeg
+  --collect-all yt_dlp
   --hidden-import tkinter --hidden-import ssl --hidden-import sqlite3
   --hidden-import numpy
 )

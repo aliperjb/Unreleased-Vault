@@ -167,7 +167,7 @@ jobs:
             --icon icon_vault.ico `
             --paths . `
             --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes `
-            --collect-all yt_dlp --collect-all imageio_ffmpeg `
+            --collect-all yt_dlp `
             --hidden-import tkinter --hidden-import ssl --hidden-import sqlite3 --hidden-import numpy `
             --add-data "app.py;." --add-data "vault.py;." --add-data "deepsearch.py;." `
             --add-data "dupes.py;." --add-data "index.html;." --add-data "icon.png;." `
