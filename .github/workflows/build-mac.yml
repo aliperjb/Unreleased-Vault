@@ -71,7 +71,9 @@ jobs:
           # it must at least be the right kind of binary for this machine
           file "$APP/Contents/MacOS/Unreleased Vault" || true
           mkdir -p out
-          cp "$DMG" "out/Unreleased-Vault-${{ steps.ver.outputs.value }}-${{ matrix.arch }}.dmg"
+          # No version in the file name, so .../releases/latest/download/<name> keeps
+          # working for every future release. The release tag carries the version.
+          cp "$DMG" "out/Unreleased-Vault-${{ matrix.arch }}.dmg"
           ls -lh out
 
       - name: Start the built app and check it answers

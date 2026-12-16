@@ -85,7 +85,7 @@ In GitHub Desktop: History tab -> right-click your latest commit ->
 That runs the build again and publishes the disk images on your Releases page.
 The address stays the same for every future version:
 
-  https://github.com/YOURNAME/unreleased-vault/releases/latest/download/Unreleased-Vault-4.36-apple-silicon.dmg
+  https://github.com/aliperjb/Unreleased-Vault/releases/latest/download/Unreleased-Vault-apple-silicon.dmg
 
 Paste that into the LINKS block at the bottom of the website's index.html and
 the Mac button works.
@@ -112,8 +112,8 @@ TWO FILES, TWO KINDS OF MAC
 ---------------------------
 A Mac build only runs on the chip it was compiled for, so it builds both:
 
-  Unreleased-Vault-<version>-apple-silicon.dmg   M1 and later
-  Unreleased-Vault-<version>-intel.dmg           older Intel Macs
+  Unreleased-Vault-apple-silicon.dmg   M1 and later
+  Unreleased-Vault-intel.dmg           older Intel Macs
 
 GitHub is retiring its Intel machines over time. If that half ever fails the
 Apple Silicon build still ships - one failure does not block the release.
