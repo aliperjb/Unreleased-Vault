@@ -10,7 +10,7 @@
 # Do not use macos-13 or macos-12: both were retired and a job asking for one
 # waits for a machine that no longer exists, then gets cancelled.
 
-name: Build Mac app
+name: Build the apps
 
 on:
   push:
@@ -139,9 +139,86 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch the build tools
+        run: |
+          python -m pip install --upgrade pip wheel
+          python -m pip install pyinstaller yt-dlp imageio-ffmpeg numpy
+
+      - name: Build the app
+        shell: pwsh
+        run: |
+          Copy-Item "Unreleased Vault.pyw" main.py
+          # Same reasoning as the Mac build: the launcher loads app/vault/deepsearch/
+          # dupes at run time, so PyInstaller has to be told to follow their imports.
+          python -m PyInstaller --noconfirm --clean --windowed --onedir `
+            --name "Unreleased Vault" `
+            --icon icon_vault.ico `
+            --paths . `
+            --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes `
+            --collect-all yt_dlp --collect-all imageio_ffmpeg `
+            --hidden-import tkinter --hidden-import ssl --hidden-import sqlite3 --hidden-import numpy `
+            --add-data "app.py;." --add-data "vault.py;." --add-data "deepsearch.py;." `
+            --add-data "dupes.py;." --add-data "index.html;." --add-data "icon.png;." `
+            --add-data "icon_small.png;." --add-data "icon_vault.ico;." `
+            main.py
+          if (-not (Test-Path "dist/Unreleased Vault/Unreleased Vault.exe")) {
+            Write-Error "::error::The build produced no exe"; exit 1
+          }
+
+      - name: Start it and check it answers
+        shell: pwsh
+        env:
+          SCV_SERVER_ONLY: "1"
+          SCV_HEARTBEAT: "30"
+        run: |
+          $log = "$env:USERPROFILE\.soundcloud_vault.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          $p = Start-Process -FilePath "dist/Unreleased Vault/Unreleased Vault.exe" -PassThru
+          $ok = $false
+          foreach ($i in 1..150) {
+            try {
+              $r = Invoke-WebRequest -Uri "http://127.0.0.1:8765/api/ping" -TimeoutSec 3 -UseBasicParsing
+              if ($r.Content -match '"version"') { $ok = $true; Write-Host "Answered after ~$($i*2)s."; break }
+            } catch {}
+            if ($p.HasExited) { Write-Host "It quit on its own after ~$($i*2)s."; break }
+            Start-Sleep -Seconds 2
+          }
+          Write-Host "=============== the app's own log ==============="
+          if (Test-Path $log) { Get-Content $log } else { Write-Host "(no log written)" }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          if (-not $ok) { Write-Error "::error::The app never served on port 8765 - see its log above"; exit 1 }
+          Write-Host "The packaged app starts and serves on Windows."
+
+      - name: Pack it up
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Compress-Archive -Path "dist/Unreleased Vault/*" -DestinationPath "out/Unreleased-Vault-windows.zip" -Force
+          Get-ChildItem out
+
+      - name: Keep the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
   release:
     name: Publish the release
-    needs: build
+    needs: [build, windows]
     if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     permissions:
@@ -151,20 +228,22 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: dist
-          pattern: dmg-*
+          pattern: "*"
           merge-multiple: true
 
       - name: Make sure at least one build succeeded
         run: |
           ls -R dist
-          count=$(find dist -name '*.dmg' | wc -l)
-          [ "$count" -gt 0 ] || { echo "::error::Every Mac build failed - nothing to release"; exit 1; }
-          echo "Releasing $count disk image(s)"
+          count=$(find dist \( -name '*.dmg' -o -name '*.zip' \) | wc -l)
+          [ "$count" -gt 0 ] || { echo "::error::Every build failed - nothing to release"; exit 1; }
+          echo "Releasing $count file(s)"
 
       - name: Attach them to the release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.dmg
+          files: |
+            dist/*.dmg
+            dist/*.zip
           generate_release_notes: true
           body: |
             ### Installing on a Mac
