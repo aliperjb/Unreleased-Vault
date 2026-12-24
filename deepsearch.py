@@ -12,6 +12,7 @@ Deep unreleased search.
 Runs as a background job with progress and partial results.
 """
 import csv
+import functools
 import io
 import json
 from pathlib import Path
@@ -69,6 +70,9 @@ GENERIC_SONG = {"unreleased", "unreleased song", "new song", "song", "leak", "le
 TRACK_TAG = re.compile(r"[\(\[]\s*(unreleased|leak(ed)?|snippet|cdq|hq|lq|og|v\d|prod\.?|feat\.?|ft\.?|full|demo|"
                        r"scrapped|throwaway|alt|alternate|early|session|ref(erence)?)\b", re.I)
 
+# a tracker row that's a "grail": the word itself or the emoji markers trackers put in the name/notes
+GRAIL_RX = re.compile(r"grail|👑|💎|🐐|🗿|🔥|⭐", re.I)
+
 # chatter that isn't a song title
 STOP = {"unreleased", "leak", "leaks", "leaked", "snippet", "snippets", "song", "songs", "the song", "this song",
         "full song", "new song", "album", "tracklist", "tracker", "anyone", "help", "discussion", "thread", "rate",
@@ -87,6 +91,28 @@ BAD_PARTS = re.compile(
     r"\bany(one|body)\b|\bwhat is\b|\bhow do\b|\bi think\b|\bi need\b|\bplease\b|\bhelp\b|\?", re.I)
 SHEET_RX = re.compile(r"docs\.google\.com/spreadsheets/(?:u/\d+/)?d/(e/[A-Za-z0-9_-]{20,}|[A-Za-z0-9_-]{25,})")
 TRACKER_WORDS = re.compile(r"track[eë]r|unreleased|leaks?|snippets|vault|archive|unrel|discography of leaks|grails?", re.I)
+
+# download links a tracker row carries. Bare domains too: many sheets paste them without https://
+ROW_URL = re.compile(
+    r"(?:https?://|www\.)[^\s<>\"',;|]+|(?:drive\.google\.com|docs\.google\.com|mega\.nz|dropbox\.com|"
+    r"dbree\.org|pillowcase\.su|pillow\.link|krakenfiles\.com|gofile\.io|pixeldrain\.com|catbox\.moe|"
+    r"file\.garden|mediafire\.com|soundcloud\.com|youtu\.be|youtube\.com|archive\.org|audiomack\.com|"
+    r"bandcamp\.com|dailymotion\.com|bilibili\.com)/[^\s<>\"',;|]+", re.I)
+
+
+def row_links(row):
+    """Every download link in one tracker row, cleaned and de-duplicated."""
+    out = []
+    for cell in row:
+        for m in ROW_URL.finditer(cell or ""):
+            u = m.group(0).rstrip(").,;>]}")
+            if not u.lower().startswith(("http://", "https://")):
+                u = "https://" + u
+            if SHEET_RX.search(u):
+                continue            # a link to another tracker, not a file
+            if u not in out:
+                out.append(u)
+    return out[:8]
 EDGE_JUNK = " -–—:;,.!|/*#\"'“”‘’()[]{}"
 
 
@@ -105,8 +131,14 @@ def deaccent(s):
     return "".join(c for c in unicodedata.normalize("NFKD", s or "") if not unicodedata.combining(c))
 
 
-def compact(s):
+@functools.lru_cache(maxsize=8192)
+def cached_compact(s):
     return re.sub(r"[^a-z0-9]", "", deaccent(s).lower())
+
+
+def compact(s):
+    """Hot path: called for every upload examined. Memoized — the same titles repeat constantly."""
+    return cached_compact(s)
 
 
 def artist_aliases(artist):
@@ -222,7 +254,9 @@ class DeepSearch:
         return items[:n]
 
     def sc_search(self, kind, q, n):
-        return self.sc_paged(f"{SC}/search/{kind}?" + urllib.parse.urlencode({"q": q, "limit": 200 if kind == "tracks" else 50}), n)
+        # ask for the page size we'll actually use: requesting 200 to keep 50 quadrupled
+        # every query's download and JSON-parse time
+        return self.sc_paged(f"{SC}/search/{kind}?" + urllib.parse.urlencode({"q": q, "limit": min(200, max(1, n))}), n)
 
     def yt_search(self, q, n):
         """YouTube search through yt-dlp (no API key). Returns app-style entries."""
@@ -351,7 +385,8 @@ class DeepSearch:
         return [self.app._api_track_to_entry(t) for t in items if t and t.get("kind") == "track" and t.get("title")]
 
     # ---------------------------------------------------------------- stage: keyword searches
-    def keyword_search(self):
+    def keyword_search(self, yt=True):
+        """SoundCloud keyword sweep; yt=False skips the YouTube half of it."""
         qs = [t.format(a=self.artist) for t in self.app.SEARCH_TEMPLATES[:self.cfg["queries"]]]
         qs += [f"{a} unreleased" for a in self.aliases if a != self.akey][:2]
         qs += [f"{a} leak" for a in self.aliases if a != self.akey][:2]
@@ -384,7 +419,9 @@ class DeepSearch:
             self.job.update(f"Searching SoundCloud + YouTube ({done[0]}/{len(qs) + len(ytq)} searches)…",
                             5 + 25 * done[0] / (len(qs) + len(ytq)))
         with ThreadPoolExecutor(max_workers=8) as pool:
-            futs = [pool.submit(one, q) for q in qs] + [pool.submit(yt_one, q) for q in ytq]
+            futs = [pool.submit(one, q) for q in qs]
+            if yt:
+                futs += [pool.submit(yt_one, q) for q in ytq]
             for f in futs:
                 f.result()
 
@@ -508,8 +545,12 @@ class DeepSearch:
 
     # title extraction ------------------------------------------------------
     def artist_rx(self):
-        names = [re.escape(self.artist).replace(r"\ ", r"\s*")] + [re.escape(a) for a in self.aliases]
-        return "(?:" + "|".join(names) + ")"
+        rx = getattr(self, "_artist_rx", None)
+        if rx is None:                      # built once per search, not once per upload examined
+            names = [re.escape(self.artist).replace(r"\ ", r"\s*")] + [re.escape(a) for a in self.aliases]
+            rx = self._artist_rx = re.compile("(?:" + "|".join(names) + ")", re.I)
+            return rx.pattern
+        return rx.pattern
 
     def extract_titles(self, text):
         if not text or len(text) > 20000:
@@ -566,7 +607,7 @@ class DeepSearch:
             return f"{base}/pubhtml?gid={t['gid']}"
         return f"{base}/edit#gid={t['gid']}" + (f"&range=A{row}" if t["exact_rows"] else "")
 
-    def add_title(self, title, source, weight=1, info=None, aliases=(), era="", order=None, link=None):
+    def add_title(self, title, source, weight=1, info=None, aliases=(), era="", order=None, link=None, files=None, grail=False):
         k = self.app.libkey(title)
         if not k or len(k) < 2:
             return
@@ -574,7 +615,7 @@ class DeepSearch:
             d = self.titles.get(k)
             if not d:
                 d = self.titles[k] = {"name": title, "mentions": 0, "count": 0, "sources": set(), "info": None, "aliases": set(),
-                                      "forms": defaultdict(int), "era": "", "order": None, "reddit": 0}
+                                      "forms": defaultdict(int), "era": "", "order": None, "reddit": 0, "grail": False}
             d["mentions"] += weight
             d["count"] += 1
             d["sources"].add(source)
@@ -586,8 +627,16 @@ class DeepSearch:
                 d["era"] = era
             if order is not None and d["order"] is None:
                 d["order"] = order
+            if grail:
+                d["grail"] = True
                 d["name"] = title  # the tracker's spelling wins
                 d["link"] = link
+            if files:  # the tracker row's own download links (mp3/drive/pixeldrain/...)
+                got = d.setdefault("files", [])
+                for u in files:
+                    if u not in got:
+                        got.append(u)
+                del got[8:]
             if source == "reddit":
                 d["reddit"] += 1
 
@@ -1056,6 +1105,9 @@ class DeepSearch:
             if not title:
                 continue
             info = " · ".join(x for x in (cell(row, "avail"), cell(row, "quality")) if x and len(x) < 30)
+            # trackers flag their crown jewels with markers (👑 💎 🐐 🔥 …) or the word "grail":
+            # give those songs the gold treatment
+            grail = bool(GRAIL_RX.search(" ".join(row)))
             status = self.row_status(cell(row, "status"), cell(row, "avail"), cell(row, "notes"))
             if status:
                 k = self.app.libkey(title)
@@ -1068,7 +1120,9 @@ class DeepSearch:
             self.add_title(title, "tracker", 4, info or None,
                            [a for a in (self.clean_tracker_title(x) for x in alts) if a],
                            era=(era if era and len(cell(row, "era")) <= 4 else (cell(row, "era") or era))[:40],
-                           order=self.tracker_order, link=self.tracker_link(ri))
+                           order=self.tracker_order, link=self.tracker_link(ri),
+                           files=row_links(row),          # the row's own download links, picked up right away
+                           grail=grail)
             n += 1
         return n
 
@@ -1103,7 +1157,7 @@ class DeepSearch:
                 self.publish()
         with ThreadPoolExecutor(max_workers=6) as pool:
             list(pool.map(one, cand))
-        self.yt_title_searches(cand)
+        # no YouTube title sweep: the site is nearly all protected uploads now
 
     def yt_title_searches(self, cand):
         limit = self.cfg["yt_titles"]
