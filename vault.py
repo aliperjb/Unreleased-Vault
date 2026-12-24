@@ -19,6 +19,8 @@ from difflib import SequenceMatcher
 import deepsearch
 from deepsearch import DEPTH, SHEET_RX, Job, JOBS
 
+squash = deepsearch.compact
+
 CFG = dict(DEPTH["normal"], playlists=12, accounts=6, community=False)
 
 
@@ -32,6 +34,7 @@ class VaultSearch(deepsearch.DeepSearch):
         self.songs_lock = threading.Lock()
         self.seeded = {}  # id(song) -> uploads found by the leak-playlist sweep
         self.last_publish = 0.0
+        self._dirty = True         # something changed since the last published list
         self.subs = []
         self.released_out = []
 
@@ -145,14 +148,23 @@ class VaultSearch(deepsearch.DeepSearch):
                     "name": d["name"], "era": d["era"], "info": d["info"], "order": d["order"],
                     "tracker_link": d.get("link"), "aliases": sorted(d["aliases"]), "keys": sorted(keys | {self.mkey(k) for k in keys}),
                     "status": "queued", "best": None, "versions": [], "total_plays": 0, "pop": 0,
+                    "grail": bool(d.get("grail")),   # the tracker flags this one as a crown jewel
+                    "files": list(d.get("files") or [])[:8],   # the tracker row's own download links
                 })
+                song = self.songs[-1]
+                if song["files"]:
+                    # the tracker itself links the song: playable + downloadable right away,
+                    # before any SoundCloud/YouTube searching has happened
+                    self.apply_versions(song, [], done=False)
             self.job.update("Checking the list against the official discography…", 14)
             self.drop_released()
+            self.job.update("Reading the tracker's download links…", 15)
+            self.attach_tracker_files()
             self.job.update(f"Found {len(self.songs)} unreleased songs in the tracker. Now finding MP3s…", 15)
         else:
             self.source = "uploads"
-            self.job.update("No tracker found, so building the list from SoundCloud and YouTube uploads…", 10)
-            self.keyword_search()
+            self.job.update("No tracker found, so building the list from SoundCloud uploads…", 10)
+            self.keyword_search(yt=False)
             for g in self.group():
                 vs = sorted(g["versions"], key=lambda x: -x["score"])
                 self.songs.append({
@@ -168,6 +180,7 @@ class VaultSearch(deepsearch.DeepSearch):
                     self.released_out.append({"name": song["name"], "reason": "streaming", "era": "",
                                               "official": off, "aliases": []})
             self.drop_released(fuzzy=True)
+        self._dirty = True
         self.publish_list(force=True)
 
     # ---------------------------------------------------------------- step 2: an MP3 for each song
@@ -184,6 +197,102 @@ class VaultSearch(deepsearch.DeepSearch):
             if len(short.split()) >= 2 and long_.startswith(short + " "):
                 return True
         return False
+
+    # ---- files the tracker itself links to
+    DIRECT = re.compile(r"\.(mp3|m4a|wav|flac|ogg|opus|aac)(\?|$)", re.I)
+    PLAYS = re.compile(r"(soundcloud\.com/|youtube\.com/|youtu\.be/|archive\.org/|audiomack\.com/|bandcamp\.com/|"
+                       r"dropbox\.com/|dailymotion\.com/|bilibili\.com/)", re.I)
+    DRIVE = re.compile(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:export=download&)?id=)([\w-]{20,})")
+    PXD = re.compile(r"pixeldrain\.com/(?:u|l|api/file)/(?P<id>[\w]+)", re.I)
+    PILLOW = re.compile(r"(?:pillowcase\.su|pillows\.su|pillow\.link)/(?:f/|api/download/)?(?P<id>[\w-]{4,})", re.I)
+    MEGA = re.compile(r"mega(?:\.co)?\.nz/(?:file/|#!|#)[\w-]{8}[#!][\w-]{43}", re.I)
+    DBREE = re.compile(r"dbree\.(?:org|vg|info)/", re.I)
+    KRAKEN = re.compile(r"krakenfiles\.com/view/[\w]+/", re.I)
+    GOFILE = re.compile(r"gofile\.io/(?:d/|download/)?[\w]{6,}", re.I)
+    MFIRE = re.compile(r"(?:mediafire\.com/(?:file/)?|download\d*\.mediafire\.com/)", re.I)
+
+    @staticmethod
+    def fix_link(u):
+        """Rewrite a share link into the form the app's fetcher wants."""
+        m = vault_drive(u)
+        if m:
+            return f"https://drive.google.com/uc?export=download&id={m}"
+        p = VaultSearch.PXD.search(u)
+        if p:  # pixeldrain share page -> direct download (the file itself, no page)
+            return f"https://pixeldrain.com/api/file/{p.group('id')}?download"
+        pl = VaultSearch.PILLOW.search(u)
+        if pl:  # pillowcase share page -> its download API (the fetcher skips captcha pages gracefully)
+            return f"https://pillows.su/api/download/{pl.group('id')}"
+        return re.sub(r"[?&]dl=0", "?dl=1", u).replace("?&", "?") if "dropbox.com/" in u else u
+
+    def tracker_versions(self, song):
+        """The tracker's own files as versions. They outrank anything found by searching."""
+        out, links = [], []
+        for u in (song.get("files") or [])[:8]:
+            u = self.fix_link(u)
+            host = deepsearch.urllib.parse.urlparse(u).netloc.replace("www.", "") or "link"
+            direct = bool(self.DIRECT.search(u))
+            playable = direct or bool(self.PLAYS.search(u)) or bool(self.DRIVE.search(u)) or \
+                bool(self.PXD.search(u)) or bool(self.PILLOW.search(u)) or bool(self.MEGA.search(u)) or \
+                bool(self.DBREE.search(u)) or bool(self.KRAKEN.search(u)) or \
+                bool(self.GOFILE.search(u)) or bool(self.MFIRE.search(u))
+            if not playable:
+                links.append({"url": u, "host": host})   # Mega, DBREE, Pillowcase: open button
+                continue
+            out.append({
+                "title": f"{song['name']} — tracker file ({host})", "url": u, "uploader": "the tracker",
+                "duration": 0, "plays": 0, "likes": 0, "artwork": None, "uploaded": "",
+                "tags": ["tracker"], "score": 132 if direct else 124, "song": song["name"],
+                "source": "tracker", "platform": "tracker", "role": "main", "official": False,
+                "from_tracker": True,
+            })
+        song["tracker_links"] = links
+        return out
+
+    def attach_tracker_files(self):
+        """Second, separate read of the chosen tracker: give each song the links on its own row.
+        Nothing the list builder does is touched; any failure leaves the list exactly as it was."""
+        try:
+            needed = {}
+            for song in self.songs:
+                link = song.get("tracker_link") or ""
+                m = re.search(r"/d/(e/[A-Za-z0-9_-]+|[A-Za-z0-9_-]{25,})/(pubhtml|edit)", link)
+                g = re.search(r"[#&?]gid=(\d+)", link)
+                r = re.search(r"[&?]range=A(\d+)", link)
+                if m and g and r:
+                    needed.setdefault((m.group(1), g.group(1), m.group(2) == "pubhtml"), {})[int(r.group(1))] = song
+            if not needed:
+                self.diag.append("Tracker links: the sheet was read by a route that skips rows, so no links")
+                return
+            got = 0
+            for (sid, gid, published), by_row in needed.items():
+                url = (f"https://docs.google.com/spreadsheets/d/{sid}/pub?output=csv&gid={gid}" if published
+                       else f"https://docs.google.com/spreadsheets/d/{sid}/export?format=csv&gid={gid}")
+                try:
+                    text = self.get(url, headers=deepsearch.WEB_HDRS, timeout=30)
+                    if text.lstrip().startswith("<"):
+                        raise RuntimeError("got a page instead of CSV")
+                except Exception as exc:
+                    self.diag.append(f"Tracker links: tab {gid} couldn't be read again ({str(exc)[:60]})")
+                    continue
+                rows = list(deepsearch.csv.reader(deepsearch.io.StringIO(text)))
+                for ri, song in by_row.items():
+                    if not (0 < ri <= len(rows)):
+                        continue
+                    row = rows[ri - 1]
+                    rowtext = squash(" ".join(row))
+                    if squash(song["name"]) not in rowtext:
+                        continue      # rows shifted between reads: skip rather than attach the wrong file
+                    links = deepsearch.row_links(row)
+                    if links and links != (song.get("files") or []):
+                        song["files"] = links
+                        self.apply_versions(song, [], done=False)   # playable + downloadable now
+                        got += 1
+                    elif links:
+                        got += 1
+            self.diag.append(f"Tracker links: {got} song(s) have the tracker's own file attached")
+        except Exception as exc:
+            self.diag.append(f"Tracker links couldn't be read ({str(exc)[:80]}), list is unchanged")
 
     platform_of = staticmethod(deepsearch.platform_of)
 
@@ -322,59 +431,59 @@ class VaultSearch(deepsearch.DeepSearch):
     def full_version(vs):
         return any("snippet" not in v["tags"] for v in vs)
 
+    @staticmethod
+    def have_platform(vs):
+        """A full version that came from a search, not only the tracker's own file."""
+        return any("snippet" not in v["tags"] and not v.get("from_tracker") for v in vs)
+
     def resolve(self, song):
-        """Find uploads of one song. Updates the song dict in place."""
+        """Find uploads of one song. Updates the song in place. Searches SoundCloud only:
+        YouTube and the other video sites are nearly all protected/DRM uploads, and the
+        tracker's own files cover the rest."""
         song["status"] = "searching"
         found = list(song["versions"])
         names = [song["name"]] + [a for a in song["aliases"] if a][:2]
         nick = next((a for a in self.aliases if a != self.akey and a not in self.akey.split()[:1]), None)
 
-        def queries(platform):
+        def queries():
             qs = [f"{self.artist} {n}" for n in names]
-            qs += [f"{names[0]} {self.artist} leak", f"{names[0]} unreleased {self.artist}"]
+            qs += [f"{names[0]} {self.artist} leak"]
             if nick:
                 qs.append(f"{nick} {names[0]}")
-            if platform == "youtube":
-                qs = qs[:1] + [f"{self.artist} {names[0]} unreleased"] + qs[1:]
             return list(dict.fromkeys(qs))
 
-        def run(platform, search, limit):
-            nonlocal found
-            for q in queries(platform)[:limit]:
-                if self.job.cancelled:
-                    return
-                self.app.background_pause()  # the person is waiting for a song to start: let it go first
-                try:
-                    new = self.collect(search(q), song, "title")
-                except Exception as exc:
-                    print(f"  {platform} search failed for {q!r}: {exc}")
-                    new = []
-                if new:
-                    found += new
-                    self.apply_versions(song, found, done=False)  # playable now; keep looking for better
-                    self.publish_list()
-                if self.full_version(found + song["versions"]):
-                    return
-
-        run("soundcloud", lambda q: self.raw_to_entries(self.sc_search("tracks", q, 50)), 5)
-        # YouTube only as a last resort: asking it for every song gets this connection blocked
-        # ("prove you're not a bot"). Tick "Also check YouTube for every song" to search it anyway.
-        if self.youtube_all or not (found or song["versions"]):
-            run("youtube", lambda q: self.yt_search(q, 8), 4 if self.youtube_all else 2)
-        if not self.full_version(found):  # rarer places, only for songs still without a full version
-            run("dailymotion", lambda q: self.dailymotion_search(q), 2)
-        if not self.full_version(found):
-            run("bilibili", lambda q: self.bilibili_search(q), 1)
+        for q in queries()[:3]:
+            if self.job.cancelled:
+                return
+            self.app.background_pause()  # the person is waiting for a song to start: let it go first
+            try:
+                new = self.collect(self.raw_to_entries(self.sc_search("tracks", q, 50)), song, "title")
+            except Exception as exc:
+                print(f"  soundcloud search failed for {q!r}: {exc}")
+                new = []
+            if new:
+                found += new
+                self.apply_versions(song, found, done=False)  # playable now; keep looking for better
+                self.publish_list()
+            if self.full_version(found + song["versions"]):
+                return
         self.apply_versions(song, found, done=True)
 
     def apply_versions(self, song, found, done):
         """Merge uploads into a song and pick its best one. done=False: still searching, but
-        the song is already playable with what's been found so far."""
+        the song is already playable with what's been found so far.
+        The tracker's own files are only used while SoundCloud is thin: fewer than 2 uploads
+        of the song. Past that they'd just duplicate what's already there."""
         with self.songs_lock:
-            uniq = {}
+            trk = self.tracker_versions(song)   # also refreshes song["tracker_links"]
+            merged = {}
             for v in list(found) + list(song["versions"]) + self.seeded.get(id(song), []):
-                uniq.setdefault(v["url"], v)
-            vs = sorted(uniq.values(), key=lambda x: -x["score"])
+                merged.setdefault(v["url"], v)
+            sc_count = sum(1 for v in merged.values() if v["platform"] == "soundcloud")
+            for v in trk:
+                merged.setdefault(v["url"], v)
+            vs = [v for v in merged.values() if v["platform"] != "tracker" or sc_count < 2]
+            vs = sorted(vs, key=lambda x: -x["score"])
             if self.full_version(vs):  # a full upload beats any snippet
                 vs.sort(key=lambda v: ("snippet" in v["tags"], -v["score"]))
             song["versions"] = vs
@@ -388,9 +497,12 @@ class VaultSearch(deepsearch.DeepSearch):
                 song["status"] = "missing"
             song["more"] = not done  # "still looking for more versions"
             song["feature"] = bool(vs) and all(v.get("role") == "feature" for v in vs)
+            self._dirty = True
 
     def seed_from_leak_sources(self):
-        """Leak playlists + leak accounts: one sweep that often covers many songs at once."""
+        """Leak playlists + leak accounts on SoundCloud: one sweep that often covers many songs
+        at once. (Internet Archive is no longer swept: nearly everything there is a re-upload of
+        something SoundCloud or the tracker already has.)"""
         # runs alongside the per-song searches: progress text is theirs, this only adds counts
         deepsearch.QUIET.on = True
         try:
@@ -398,11 +510,6 @@ class VaultSearch(deepsearch.DeepSearch):
             self.accounts()
         except Exception as exc:
             print("  leak sources failed:", exc)
-        try:
-            files = self.archive_pool()
-            self.add_entries(files, "archive", curated=True)
-        except Exception as exc:
-            print("  archive failed:", exc)
         with self.tracks_lock:
             pool = list(self.tracks)
         if not pool:
@@ -421,7 +528,9 @@ class VaultSearch(deepsearch.DeepSearch):
         self.publish_list(force=True)
 
     def resolve_all(self):
-        todo = [s for s in self.songs if s["status"] == "queued"]
+        # "found" songs that only have the tracker's own file still need the upload search,
+        # so their uploads get merged in and the "finding more versions" tag can clear
+        todo = [s for s in self.songs if s["status"] == "queued" or (s.get("files") and s.get("more"))]
         total = len(todo)
         if not total:
             return
@@ -450,7 +559,10 @@ class VaultSearch(deepsearch.DeepSearch):
         now = time.time()
         if not force and now - self.last_publish < 1.0:
             return
+        if not force and not self._dirty:
+            return                      # nothing changed since the last publish: skip the full rebuild
         self.last_publish = now
+        self._dirty = False
         with self.songs_lock:
             songs = [{k: v for k, v in s.items() if k != "keys"} for s in self.songs]
         res = {
@@ -501,6 +613,12 @@ class VaultSearch(deepsearch.DeepSearch):
             job.done = True
 
 
+def vault_drive(u):
+    """Drive file id in a link, or None."""
+    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:export=download&)?id=)([\w-]{20,})", u or "")
+    return m.group(1) if m else None
+
+
 def start(app, artist, tracker_url="", youtube_all=False):
     job = Job(artist, "normal", True, tracker_url)
     JOBS[job.id] = job
@@ -521,10 +639,6 @@ def resolve_one(app, artist, title, aliases=(), query=None):
         try:
             found += [vs.make_track(e, "title", vs.belongs(e) or "main") for e in vs.raw_to_entries(vs.sc_search("tracks", query, 30))
                       if e.get("webpage_url") and vs.belongs(e)]
-        except Exception:
-            pass
-        try:
-            found += [vs.make_track(e, "title", vs.belongs(e) or "main") for e in vs.yt_search(query, 10) if vs.belongs(e)]
         except Exception:
             pass
         song["versions"] = sorted({v["url"]: v for v in found}.values(), key=lambda x: -x["score"])
