@@ -9,10 +9,12 @@ SoundCloud Vault
 Run:  python app.py      (opens http://127.0.0.1:8765 in your browser)
 Needs: pip install -U yt-dlp imageio-ffmpeg
 """
+import base64
 import collections
 import json
 import math
 import os
+import functools
 import re
 import shutil
 import sys
@@ -35,47 +37,57 @@ except ImportError:  # pragma: no cover
 JS_RUNTIME = {}  # {"path": deno executable} once available
 
 
+_JS_ENSURE_LOCK = threading.Lock()
+
+
 def ensure_js_runtime():
     """YouTube now requires yt-dlp to run a small JavaScript challenge; without a JS runtime some
     videos' audio links are refused or cut off. Use Deno if installed, otherwise fetch the official
-    Deno build once from PyPI (checksum-verified) into the app's data folder."""
-    import zipfile, io, hashlib, platform
-    try:
-        import yt_dlp_ejs  # noqa: F401  (the challenge solver scripts; bundled with yt-dlp[default])
-        JS_RUNTIME["ejs_bundled"] = True
-    except Exception:
-        pass
-    exe = "deno.exe" if sys.platform.startswith("win") else "deno"
-    found = shutil.which("deno")
-    home = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Unreleased Vault" / "deno"
-    if not found and (home / exe).is_file():
-        found = str(home / exe)
-    if not found:
+    Deno build once from PyPI (checksum-verified) into the app's data folder.
+    Now lazy: called the first time yt-dlp actually runs (search no longer uses YouTube, so
+    startup no longer downloads ~90 MB or warms YouTube up for nothing)."""
+    with _JS_ENSURE_LOCK:
+        if JS_RUNTIME.get("path"):
+            return JS_RUNTIME["path"]   # already set up
+        import zipfile, io, hashlib, platform
         try:
-            tag = {"win32": "win_amd64", "darwin": "macosx_11_0_arm64" if platform.machine() == "arm64" else "macosx_10_12_x86_64"}.get(
-                sys.platform, "manylinux_2_27_aarch64" if platform.machine() in ("aarch64", "arm64") else "manylinux_2_27_x86_64")
-            meta = json.loads(_get("https://pypi.org/pypi/deno/json", timeout=20,
-                                   headers={"User-Agent": UA, "Accept": "application/json"}))
-            wheel = next(f for f in meta["urls"] if f["filename"].endswith(tag + ".whl"))
-            print(f"  getting the YouTube helper (Deno {meta['info']['version']}, {wheel['size'] // 2**20} MB)…")
-            req = urllib.request.Request(wheel["url"], headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=300) as r:
-                data = r.read()
-            if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
-                raise RuntimeError("download didn't match its checksum")
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                member = next(n for n in z.namelist() if n.replace("\\", "/").split("/")[-1] == exe)
-                home.mkdir(parents=True, exist_ok=True)
-                tmp = home / (exe + ".part")
-                tmp.write_bytes(z.read(member))
-                if not sys.platform.startswith("win"):
-                    tmp.chmod(0o755)
-                os.replace(tmp, home / exe)
+            import yt_dlp_ejs  # noqa: F401  (the challenge solver scripts; bundled with yt-dlp[default])
+            JS_RUNTIME["ejs_bundled"] = True
+        except Exception:
+            pass
+        exe = "deno.exe" if sys.platform.startswith("win") else "deno"
+        found = shutil.which("deno")
+        home = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "Unreleased Vault" / "deno"
+        if not found and (home / exe).is_file():
             found = str(home / exe)
-        except Exception as exc:
-            print("  couldn't get the YouTube helper (Deno):", exc)
-            return None
-    JS_RUNTIME["path"] = found
+        if not found:
+            try:
+                tag = {"win32": "win_amd64", "darwin": "macosx_11_0_arm64" if platform.machine() == "arm64" else "macosx_10_12_x86_64"}.get(
+                    sys.platform, "manylinux_2_27_aarch64" if platform.machine() in ("aarch64", "arm64") else "manylinux_2_27_x86_64")
+                meta = json.loads(_get("https://pypi.org/pypi/deno/json", timeout=20,
+                                       headers={"User-Agent": UA, "Accept": "application/json"}))
+                wheel = next(f for f in meta["urls"] if f["filename"].endswith(tag + ".whl"))
+                print(f"  getting the YouTube helper (Deno {meta['info']['version']}, {wheel['size'] // 2**20} MB), one time only…")
+                req = urllib.request.Request(wheel["url"], headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    data = r.read()
+                if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+                    raise RuntimeError("download didn't match its checksum")
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    member = next(n for n in z.namelist() if n.replace("\\", "/").split("/")[-1] == exe)
+                    home.mkdir(parents=True, exist_ok=True)
+                    tmp = home / (exe + ".part")
+                    tmp.write_bytes(z.read(member))
+                    if not sys.platform.startswith("win"):
+                        tmp.chmod(0o755)
+                    os.replace(tmp, home / exe)
+                found = str(home / exe)
+            except Exception as exc:
+                print("  couldn't get the YouTube helper (Deno):", exc)
+                return None
+        else:
+            print("  YouTube helper ready:", found)
+        JS_RUNTIME["path"] = found
     with _PRELOAD_LOCK:
         for u in [u for u, s in _PRELOAD.items() if s == "failed" and "youtu" in u]:
             _PRELOAD.pop(u, None)
@@ -83,13 +95,6 @@ def ensure_js_runtime():
         for u in [u for u in _SRC if "youtu" in u]:
             _SRC.pop(u, None)
     print("  YouTube helper ready:", found)
-
-    def warm():  # the first YouTube lookup sets up the challenge solver; do it before anyone presses play
-        try:
-            _ytdlp_source("https://www.youtube.com/watch?v=jNQXAC9IVRw")
-        except Exception as exc:
-            print("  YouTube warm-up:", str(exc)[:120])
-    threading.Thread(target=warm, daemon=True).start()
     return found
 
 
@@ -105,6 +110,13 @@ def _use_system_certificates():
     def init(self, params=None, *args, **kwargs):
         params = dict(params or {})
         params["compat_opts"] = set(params.get("compat_opts") or ()) | {"no-certifi"}
+        if not JS_RUNTIME.get("path") and time.time() - JS_RUNTIME.get("last_try", 0) > 600:
+            # first real yt-dlp use: fetch the YouTube helper now if it's missing (one-time)
+            JS_RUNTIME["last_try"] = time.time()
+            try:
+                ensure_js_runtime()
+            except Exception:
+                pass
         if JS_RUNTIME.get("path") and "js_runtimes" not in params:
             # YouTube needs a JavaScript runtime to unlock audio links (see ensure_js_runtime)
             params["js_runtimes"] = {"deno": {"path": JS_RUNTIME["path"]}}
@@ -117,7 +129,7 @@ def _use_system_certificates():
 
 _use_system_certificates()
 
-VERSION = "4.38"
+VERSION = "4.48"
 HOST, PORT = "127.0.0.1", int(os.environ.get("SCV_PORT", "8765"))
 CONFIG_PATH = Path.home() / ".soundcloud_vault.json"
 DEFAULT_FOLDER = str(Path.home() / "Music" / "Spotify Local Files")
@@ -196,7 +208,9 @@ def relocate_old_spares():
 def save_config(cfg):
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+        tmp = CONFIG_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2))
+        os.replace(tmp, CONFIG_PATH)   # never leaves a half-written config behind
     except Exception as exc:
         print(f"  couldn't save settings: {exc}")
 
@@ -425,12 +439,12 @@ def _get(url, timeout=12, headers=None):
                 return r.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504) and i < 3:
-                time.sleep(1.5 * (i + 1))
+                time.sleep(0.6 * (i + 1))   # was 1.5·(i+1): long retry pauses stalled searches
                 continue
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             if i < 3:
-                time.sleep(1 + i)
+                time.sleep(0.25 * (i + 1))
                 continue
             raise
 
@@ -713,6 +727,450 @@ def _search_uncached(artist, depth, include_variants):
             "matched": len(tracks), "catalog_size": len(catalog), "songs": songs}
 
 
+# ----------------------------------------------------------------------------- tracker files
+# A tracker row's file is fetched here rather than handed to yt-dlp: it is often a plain
+# audio file or a Drive link, which a video downloader handles badly or not at all.
+DIRECT_AUDIO = re.compile(r"\.(mp3|m4a|wav|flac|ogg|opus|aac)(\?|#|$)", re.I)
+DRIVE_RX = re.compile(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?(?:export=download&)?id=)([\w-]{20,})")
+PXD_RX = re.compile(r"pixeldrain\.com/(?:u|l|api/file)/(?P<id>[\w]+)", re.I)
+PILLOW_RX = re.compile(r"(?:pillowcase\.su|pillows\.su|pillow\.link)/(?:f/|api/download/)?(?P<id>[\w-]{4,})", re.I)
+MEGA_RX = re.compile(r"mega(?:\.co)?\.nz/(?:file/|#!|#)(?P<handle>[\w-]{8})[#!](?P<key>[\w-]{43})", re.I)
+DBREE_RX = re.compile(r"dbree\.(?:org|vg|info)/", re.I)
+KRAKEN_RX = re.compile(r"krakenfiles\.com/view/([\w]+)/", re.I)
+GOFILE_RX = re.compile(r"gofile\.io/(?:d/|download/)?(?P<id>[\w]{6,})", re.I)
+MFIRE_RX = re.compile(r"mediafire\.com/(?:file/)?", re.I)
+# any link the app resolves itself (tracker versions + direct playback)
+OWN_HOSTS_RX = re.compile(r"(drive\.google\.com/|pixeldrain\.com/|pillows\.su|pillowcase\.su|pillow\.link|"
+                          r"mega(?:\.co)?\.nz/|dbree\.(?:org|vg|info)/|krakenfiles\.com/|gofile\.io/|mediafire\.com/|dropbox\.com/)", re.I)
+
+
+def is_direct_audio(url):
+    return bool(DIRECT_AUDIO.search(url or ""))
+
+
+def own_fetch_worthy(url):
+    return is_direct_audio(url) or bool(OWN_HOSTS_RX.search(url or ""))
+
+
+def _fetch_to(url, dest, jid, opener=None, extra_headers=None):
+    """Stream url into dest. Returns (content type, bytes)."""
+    open_fn = opener.open if opener else urllib.request.urlopen
+    headers = {"User-Agent": UA, "Accept": "*/*"}
+    headers.update(extra_headers or {})
+    req = urllib.request.Request(url, headers=headers)
+    with open_fn(req, timeout=60) as r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        with open(dest, "wb") as fh:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+                if total and jid:
+                    with JOBS_LOCK:
+                        if jid in JOBS:
+                            JOBS[jid]["progress"] = min(84, got / total * 84)
+        return ctype, got
+
+
+# ---- per-host resolvers: turn a share link into a direct file link (+ any cookies it needs) ----
+
+def _page_get(opener, url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,*/*"})
+    with opener.open(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def _curl(args, timeout=40):
+    """System curl (ships with Windows 10+, macOS, Linux): some hosts reset connections from
+    Python's TLS stack but answer curl fine. Returns the completed process, or None."""
+    curl = shutil.which("curl")
+    if not curl:
+        return None
+    flags = 0x08000000 if sys.platform.startswith("win") else 0
+    try:
+        r = subprocess.run([curl, "-sS", "--max-time", str(timeout // 1)] + args,
+                           capture_output=True, timeout=timeout, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode not in (0, 22) or not r.stdout:   # 22 = HTTP error page, still useful
+        return None
+    return r
+
+
+def _dbree_resolve(url):
+    """DBREE sits behind DDoS-Guard: keep a cookie jar, walk the guard's check, then read the
+    direct file URL out of the page's own audio player."""
+    import http.cookiejar
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    page = _page_get(opener, url)
+    if "ddos-guard" in page.lower():
+        try:
+            _page_get(opener, "https://check.ddos-guard.net/check.js")
+            page = _page_get(opener, url)
+        except Exception:
+            pass
+    m = re.search(r'https?://[^"\']{10,300}?\.(?:mp3|wav|flac|m4a|ogg|opus|aac)(?:\?[^"\']*)?', page, re.I)
+    if not m:
+        raise RuntimeError("couldn't find the file in the dbree page (site may be showing a challenge)")
+    return m.group(0), {}, opener
+
+
+def _krakenfiles_resolve(url):
+    """KrakenFiles: the view page hides a fileHash that is POSTed back for a force-download link.
+    The site resets connections from Python's TLS stack, so the page and the POST go through
+    system curl when it's there (it is, on Windows 10+/macOS/Linux). Files behind a Turnstile
+    captcha can't be fetched and fail gracefully."""
+    fid = KRAKEN_RX.search(url).group(1)
+    base = ["-A", UA, "-L", "--max-time", "30", "--retry", "2", "--retry-delay", "1", "--retry-connrefused"]
+    r = _curl(base + [url])
+    if r is not None:
+        page = r.stdout.decode("utf-8", "replace")
+    else:
+        page = _page_get(urllib.request.build_opener(), url)
+    hm = re.search(r'name="fileHash"[^>]*value="([^"]+)"', page) or re.search(r'data-file-hash="([^"]+)"', page)
+    if not hm:
+        raise RuntimeError("krakenfiles is showing a captcha for this file")
+    body = json.dumps({"fileHash": hm.group(1)})
+    post = _curl(base + ["-H", "Content-Type: application/json", "-H", "X-Requested-With: XMLHttpRequest",
+                         "-H", f"Referer: {url}", "-d", body, f"https://krakenfiles.com/download/{fid}"])
+    if post is not None:
+        try:
+            out = json.loads(post.stdout.decode("utf-8", "replace"))
+        except ValueError:
+            raise RuntimeError("krakenfiles didn't answer the download request")
+    else:
+        req = urllib.request.Request(f"https://krakenfiles.com/download/{fid}", data=body.encode(), method="POST",
+                                     headers={"User-Agent": UA, "Content-Type": "application/json",
+                                              "X-Requested-With": "XMLHttpRequest", "Referer": url})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            out = json.loads(resp.read().decode())
+    link = out.get("url") or (out.get("data") or {}).get("url")
+    if not link:
+        raise RuntimeError("krakenfiles didn't hand over a download link")
+    return urllib.parse.urljoin("https://krakenfiles.com/", link), {}, None
+
+
+def _gofile_resolve(url):
+    """Gofile: make a throwaway guest account, ask the API for the file, fetch with that token."""
+    cid = GOFILE_RX.search(url).group("id")
+    req = urllib.request.Request("https://api.gofile.io/accounts", data=b"{}", method="POST",
+                                 headers={"User-Agent": UA, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        token = (json.loads(r.read().decode()).get("data") or {}).get("token")
+    if not token:
+        raise RuntimeError("gofile didn't issue a download account")
+    req = urllib.request.Request(f"https://api.gofile.io/contents/{cid}",
+                                 headers={"User-Agent": UA, "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = (json.loads(r.read().decode()).get("data") or {})
+    link = data.get("downloadLink") or data.get("link")
+    if not link:
+        for ch in (data.get("contents") or {}).values():
+            if ch.get("downloadLink"):
+                link = ch["downloadLink"]
+                break
+    if not link:
+        raise RuntimeError("gofile has no downloadable file at this link")
+    return link, {"Cookie": f"accountToken={token}"}, None
+
+
+def _mediafire_resolve(url):
+    """Mediafire: the share page carries the real CDN link in plain HTML."""
+    page = _page_get(urllib.request.build_opener(), url)
+    m = re.search(r'https?://download\d*\.mediafire\.com/[^"\'\\]+', page)
+    if not m:
+        raise RuntimeError("couldn't find the file in the mediafire page")
+    return m.group(0), {}, None
+
+
+# ---- mega.nz: files are AES-CTR encrypted; the key rides inside the link itself ----
+
+def _mega_sbox():
+    """AES S-box, generated (no giant table literals to get wrong)."""
+    sbox = [0] * 256
+    p = q = 1
+    rot = lambda v: ((v << 1) | (v >> 7)) & 0xFF
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)      # multiply p by 3 in GF(2^8)
+        q ^= (q << 1) & 0xFF; q ^= (q << 2) & 0xFF; q ^= (q << 4) & 0xFF   # multiply q by 9
+        if q & 0x80:
+            q ^= 0x09
+        sbox[p] = (q ^ rot(q) ^ rot(rot(q)) ^ rot(rot(rot(q))) ^ rot(rot(rot(rot(q)))) ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    return bytes(sbox)
+
+
+_M_SBOX = _mega_sbox()
+_M_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]
+
+
+def _xt(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else (a << 1) & 0xFF
+
+
+def _gmul(a, b):
+    r = 0
+    for _ in range(8):
+        if b & 1:
+            r ^= a
+        a = _xt(a)
+        b >>= 1
+    return r & 0xFF
+
+
+class _MegaAES:
+    """Minimal AES-128 forward cipher — CTR mode only ever needs encryption."""
+
+    def __init__(self, key):
+        w = [list(key[4 * i:4 * i + 4]) for i in range(4)]
+        for i in range(4, 44):
+            t = list(w[i - 1])
+            if i % 4 == 0:
+                t = t[1:] + t[:1]
+                t = [_M_SBOX[b] for b in t]
+                t[0] ^= _M_RCON[i // 4 - 1]
+            w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+        self.w = w
+
+    def block(self, b):
+        w = self.w
+        s = [b[i] ^ w[i // 4][i % 4] for i in range(16)]
+        for rnd in range(1, 10):
+            s = [_M_SBOX[x] for x in s]
+            s = [s[4 * ((c + r) % 4) + r] for c in range(4) for r in range(4)]   # shift rows
+            for c in range(4):                                                    # mix columns
+                a = s[4 * c:4 * c + 4]
+                s[4 * c] = _gmul(a[0], 2) ^ _gmul(a[1], 3) ^ a[2] ^ a[3]
+                s[4 * c + 1] = a[0] ^ _gmul(a[1], 2) ^ _gmul(a[2], 3) ^ a[3]
+                s[4 * c + 2] = a[0] ^ a[1] ^ _gmul(a[2], 2) ^ _gmul(a[3], 3)
+                s[4 * c + 3] = _gmul(a[0], 3) ^ a[1] ^ a[2] ^ _gmul(a[3], 2)
+            rk = w[4 * rnd:4 * rnd + 4]
+            s = [s[i] ^ rk[i // 4][i % 4] for i in range(16)]
+        s = [_M_SBOX[x] for x in s]
+        s = [s[4 * ((c + r) % 4) + r] for c in range(4) for r in range(4)]
+        rk = w[40:44]
+        return bytes(s[i] ^ rk[i // 4][i % 4] for i in range(16))
+
+
+def _mega_b64dec(s):
+    s = s.replace("-", "+").replace("_", "/")
+    s += "=" * (-len(s) % 4)
+    return base64.b64decode(s)
+
+
+def _mega_download(url, tmp, jid=None):
+    """Stream a mega.nz public file, decrypting AES-CTR on the fly. The 128-bit key is the
+    XOR of the two halves of the key embedded in the link; the counter starts at iv0,iv1,0,0."""
+    m = MEGA_RX.search(url or "")
+    if not m:
+        raise RuntimeError("this mega link is a folder or is missing its key")
+    handle, kstr = m.group("handle"), m.group("key")
+    key32 = _mega_b64dec(kstr)
+    if len(key32) != 32:
+        raise RuntimeError("this mega link's key doesn't look right")
+    a32 = [int.from_bytes(key32[i:i + 4], "big") for i in range(0, 32, 4)]
+    aeskey = b"".join((a32[i] ^ a32[i + 4]).to_bytes(4, "big") for i in range(4))
+    iv0, iv1 = a32[4], a32[5]
+    body = json.dumps([{"a": "g", "p": handle, "ssl": 2}]).encode()
+    req = urllib.request.Request(f"https://api.mega.co.nz/cs?id=0&n={handle}", data=body,
+                                 headers={"User-Agent": UA, "Content-Type": "text/plain"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        resp = json.loads(r.read().decode())
+    first = resp[0] if resp else None
+    info = first if isinstance(first, dict) else {}   # a bare negative int (e.g. -9) means the file is gone
+    if isinstance(first, int) and first < 0 or info.get("e"):
+        raise RuntimeError("mega says this file is gone or the link is wrong")
+    size, gurl = info.get("s"), info.get("g")
+    if not gurl or not size:
+        raise RuntimeError("mega won't serve this file (gone, or the link is a folder)")
+    aes = _MegaAES(aeskey)
+    counter = ((iv0 << 32) + iv1) << 64
+    got = 0
+    tail = b""
+    with urllib.request.urlopen(gurl, timeout=60) as r, open(tmp, "wb") as fh:
+        while True:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            got += len(chunk)
+            buf = tail + chunk
+            n = len(buf) // 16
+            if n:
+                # Mega's CTR: the 128-bit counter advances by 1 per 16-byte block
+                # (same as the mega SDK, megatools and mega.js)
+                ks = b"".join(aes.block(((counter + i) % (1 << 128)).to_bytes(16, "big"))
+                              for i in range(n))
+                fh.write(bytes(x ^ y for x, y in zip(buf[:n * 16], ks)))
+                counter = (counter + n) % (1 << 128)
+            tail = buf[n * 16:]
+            if jid:
+                with JOBS_LOCK:
+                    if jid in JOBS:
+                        JOBS[jid]["progress"] = min(84, got / size * 84)
+    if tail:
+        ks = aes.block(counter.to_bytes(16, "big"))
+        with open(tmp, "ab") as fh:
+            fh.write(bytes(x ^ y for x, y in zip(tail, ks)))
+    return size
+
+
+def _own_fetch(url, work, jid=None):
+    """Fetch a tracker file and turn it into an MP3. Returns yt-dlp-shaped info."""
+    import http.cookiejar
+    u = url or ""
+    drive = DRIVE_RX.search(u)
+    pxd = PXD_RX.search(u)
+    pillow_rx = PILLOW_RX.search(u)
+    mega = MEGA_RX.search(u)
+    tmp = work / "dl.bin"
+    opener, target, extra = None, u, {}
+    if drive:  # a cookie jar carries Google's download-warning cookie between the two requests
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        target = "https://drive.google.com/uc?export=download&id=" + drive.group(1)
+    elif pxd:  # pixeldrain share page -> its direct-download API endpoint
+        target = f"https://pixeldrain.com/api/file/{pxd.group('id')}?download"
+    elif pillow_rx:  # pillowcase share page -> its download API; a captcha page is rejected below and the
+        target = f"https://pillows.su/api/download/{pillow_rx.group('id')}"   # download falls through to the next version
+    if pillow_rx:
+        # pillowcase resets Python's own HTTP connections (TLS fingerprint blocking) but answers ffmpeg,
+        # so the download goes straight through ffmpeg instead of the urllib fetcher below
+        ident = uuid.uuid4().hex[:8]
+        out = work / (ident + ".mp3")
+        r = _run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-rw_timeout", "30000000", "-i", target,
+                  "-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{CONFIG.get('bitrate', '320')}k", str(out)])
+        if r.returncode != 0 or not out.exists() or out.stat().st_size < 10000:
+            raise RuntimeError("pillowcase didn't hand over the file (gone, or asking for a captcha)")
+        if jid:
+            update_job(jid, status="tagging", progress=90)
+        return {"id": ident, "title": "tracker file", "uploader": "", "webpage_url": url}
+    if mega:
+        _mega_download(u, tmp, jid)      # decrypts AES-CTR as it streams; content is the original file
+        ctype = "mega/decrypted"
+    else:
+        try:
+            if KRAKEN_RX.search(u):
+                target, extra, opener = _krakenfiles_resolve(u)
+            elif GOFILE_RX.search(u):
+                target, extra, opener = _gofile_resolve(u)
+            elif MFIRE_RX.search(u) and not re.match(r"https?://download\d+\.mediafire\.com/", u, re.I):
+                target, extra, opener = _mediafire_resolve(u)
+            elif DBREE_RX.search(u):
+                target, extra, opener = _dbree_resolve(u)
+            elif "dropbox.com/" in u:
+                target = re.sub(r"[?&]dl=0", "?dl=1", u).replace("?&", "?")
+                if not re.search(r"[?&]dl=1", target):
+                    target += ("&" if "?" in target else "?") + "dl=1"
+            ctype, _ = _fetch_to(target, tmp, jid, opener, extra)
+            if drive and "text/html" in ctype:      # large-file confirmation page
+                page = tmp.read_text(encoding="utf-8", errors="replace")
+                cm = re.search(r'name="confirm" value="([^"]+)"', page) or re.search(r"confirm=([\w-]+)", page)
+                if not cm:
+                    raise RuntimeError("Google Drive asked for a confirmation the app can't give")
+                um = re.search(r'name="uuid" value="([^"]+)"', page) or re.search(r"uuid=([\w-]+)", page)
+                more = "&confirm=" + cm.group(1) + ("&uuid=" + um.group(1) if um else "")
+                ctype, _ = _fetch_to(target + more, tmp, jid, opener)
+        except urllib.error.HTTPError as e:
+            # keep the message free of "HTTP Error 404" so a dead tracker file falls through
+            # to the next version instead of stopping the whole download
+            raise RuntimeError(f"the tracker link answered {e.code}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            raise RuntimeError(f"the tracker host refused the connection ({str(e)[-60:].strip()})")
+        if "text/html" in ctype or not tmp.is_file() or tmp.stat().st_size < 20000:
+            raise RuntimeError("the tracker link returned a page, not audio")
+    ident = uuid.uuid4().hex[:8]
+    out = work / (ident + ".mp3")
+    r = _run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(tmp),
+              "-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", f"{CONFIG.get('bitrate', '320')}k", str(out)])
+    if r.returncode != 0 or not out.exists() or out.stat().st_size < 10000:
+        raise RuntimeError("the tracker file couldn't be turned into an MP3")
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+    return {"id": ident, "title": "tracker file", "uploader": "", "webpage_url": url}
+
+
+# ----------------------------------------------------------------------------- artist pictures
+ART_IMG_DIR = Path.home() / ".unreleased_vault_artist_images"
+_ART_IMG_LOCK = threading.Lock()
+_ART_IMG_LAST = [0.0]
+MUSIC_WORDS = re.compile(r"sing|rapper|musician|band|producer|songwriter|duo|group|dj|composer|"
+                         r"record|artist|vocalist|mc\b", re.I)
+
+
+def _wiki_artist_picture(name):
+    """Portrait from Wikipedia. Only pages that read like a musician qualify."""
+    url = "https://en.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(name.replace(" ", "_"), safe="")
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        d = json.loads(r.read())
+    if d.get("type") not in ("standard", None):
+        return None                      # disambiguation and list pages
+    blob = (d.get("description") or "") + " " + (d.get("extract") or "")[:300]
+    if not MUSIC_WORDS.search(blob):
+        return None                      # same name, different kind of person
+    src = (d.get("thumbnail") or {}).get("source")
+    return re.sub(r"/\d+px-", "/500px-", src) if src else None
+
+
+def _deezer_artist_picture(name):
+    """Second try: Deezer's public API, exact name match only."""
+    data = json.loads(_get("https://api.deezer.com/search/artist?" + urllib.parse.urlencode(
+        {"q": name, "limit": 8}), timeout=12)).get("data") or []
+    want = norm(name)
+    comp = re.sub(r"[^a-z0-9]", "", want)
+    hits = [d for d in data if norm(d.get("name") or "") == want] or \
+           [d for d in data if re.sub(r"[^a-z0-9]", "", norm(d.get("name") or "")) == comp]
+    if not hits:
+        return None
+    best = max(hits, key=lambda d: d.get("nb_fan") or 0)
+    return best.get("picture_big") or best.get("picture_medium") or None
+
+
+def artist_picture(name):
+    """Cached artist photo path, or None. Misses are remembered for a week."""
+    import hashlib
+    key = hashlib.sha1(norm(name).encode()).hexdigest()[:20]
+    ART_IMG_DIR.mkdir(parents=True, exist_ok=True)
+    img, miss = ART_IMG_DIR / (key + ".img"), ART_IMG_DIR / (key + ".miss")
+    try:
+        if img.is_file() and img.stat().st_size > 1200:
+            return img
+        if miss.is_file() and time.time() - miss.stat().st_mtime < 7 * 86400:
+            return None
+    except OSError:
+        pass
+    with _ART_IMG_LOCK:   # one lookup at a time
+        time.sleep(max(0.0, 0.25 - (time.time() - _ART_IMG_LAST[0])))
+        _ART_IMG_LAST[0] = time.time()
+        for find in (_wiki_artist_picture, _deezer_artist_picture):
+            try:
+                url = find(name)
+                if not url:
+                    continue
+                data = urllib.request.urlopen(urllib.request.Request(
+                    url, headers={"User-Agent": UA}), timeout=15).read()
+                good = data[:3] == b"\xff\xd8\xff" or data[:4] in (b"\x89PNG", b"RIFF")
+                if len(data) > 1200 and good:
+                    img.write_bytes(data)
+                    if miss.is_file():
+                        miss.unlink()
+                    return img
+            except Exception as exc:
+                print(f"  artist picture via {find.__name__} failed for {name!r}: {exc}")
+        try:
+            miss.write_bytes(b"")
+        except OSError:
+            pass
+        return None
+
+
 # ----------------------------------------------------------------------------- downloads
 JOBS = {}
 JOBS_LOCK = threading.Lock()
@@ -908,8 +1366,10 @@ def do_download(jid, url, artist=None, song=None):
 
     last_err = None
     try:
-        info = None
-        for attempt in range(3):
+        if own_fetch_worthy(url):
+            update_job(jid, status="downloading", progress=3)
+        info = _own_fetch(url, work, jid) if own_fetch_worthy(url) else None
+        for attempt in range(0 if info else 3):
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     info = ydl.extract_info(url, download=True)
@@ -1009,6 +1469,8 @@ def download_with_fallback(jid, urls, artist=None, song=None):
             update_job(jid, status=f"trying another version ({n + 1}/{len(urls)})", progress=1, url=url, error=None)
         do_download(jid, url, artist, song)
         with JOBS_LOCK:
+            if jid not in JOBS:   # the list was cleared while this ran
+                return
             job = dict(JOBS[jid])
         if job["status"] == "done":
             if n:
@@ -1322,11 +1784,12 @@ def get_source(url, for_user=False):
         ev.set()
 
 
-def background_pause(limit=20):
-    """Background work (scan, preloading) waits while the person is waiting for a song to start."""
+def background_pause(limit=2.0):
+    """Background work (search, scan) briefly yields while the person is waiting for a song to
+    start. Kept short: a dozen parallel search workers each stalling here for 20s froze searches."""
     end = time.time() + limit
     while USER_WAITING[0] > 0 and time.time() < end:
-        time.sleep(0.1)
+        time.sleep(0.05)
 
 
 def audio_source(url):
@@ -1619,6 +2082,7 @@ _HIST_LOCK = threading.Lock()
 QUALIFIERS = re.compile(r"\b(original|og|v\d|version|remaster(ed)?|cdq|hq|lq|final|mix|master)\b")
 
 
+@functools.lru_cache(maxsize=16384)
 def libkey(name):
     k = norm(name.replace("\u2019", "'").replace("'", ""))
     k2 = re.sub(r"\s+", " ", QUALIFIERS.sub(" ", k)).strip()
@@ -1823,8 +2287,20 @@ SC_URL = re.compile(r"https?://[^\s<>\"']+", re.I)  # any link yt-dlp understand
 
 # ----------------------------------------------------------------------------- http
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"   # keep connections open: the page polls once a second
+
     def log_message(self, *a):
         pass
+
+    def send_response(self, code, message=None):
+        # a 3xx carries no body; HTTP/1.1 needs Content-Length: 0 or the browser waits for one
+        self._no_body = 300 <= code < 400
+        super().send_response(code, message)
+
+    def end_headers(self):
+        if getattr(self, "_no_body", False):
+            self.send_header("Content-Length", "0")
+        super().end_headers()
 
     def _send(self, code, body, ctype="application/json"):
         data = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
@@ -1996,6 +2472,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", "/api/stream?path=" + urllib.parse.quote(str(done)))
             self.end_headers()
             return
+        if is_direct_audio(url):
+            self.send_response(302)          # a plain file: let the player read it directly
+            self.send_header("Location", url)
+            self.end_headers()
+            return
+        if OWN_HOSTS_RX.search(url):   # any tracker-file host the app fetches itself: get it, cache it as MP3
+            work = Path(tempfile.mkdtemp(prefix="scvdrive_"))
+            try:
+                info = _own_fetch(url, work)
+                PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+                dest = PREVIEW_DIR / (_preview_key(url) + ".mp3")
+                os.replace(work / (info["id"] + ".mp3"), dest)
+            except Exception as exc:
+                shutil.rmtree(work, ignore_errors=True)
+                return self._send(502, {"error": friendly(exc)})
+            shutil.rmtree(work, ignore_errors=True)
+            self.send_response(302)
+            self.send_header("Location", "/api/stream?path=" + urllib.parse.quote(str(dest)))
+            self.end_headers()
+            return
         try:
             info = get_source(url, for_user=True)
             if info.get("youtube") and info.get("ok"):
@@ -2071,9 +2567,9 @@ class Handler(BaseHTTPRequestHandler):
     def _stream(self, raw_path):
         try:
             p = Path(urllib.parse.unquote(raw_path)).resolve()
-            allowed = [Path(CONFIG["folder"]).expanduser().resolve(),
-                       Path(CONFIG.get("backup_folder", "")).expanduser().resolve(),
-                       Path(CONFIG.get("duplicates_folder", DEFAULT_DUPES)).expanduser().resolve(), PREVIEW_DIR.resolve()]
+            allowed = [Path(x).expanduser().resolve() for x in
+                       (CONFIG["folder"], CONFIG.get("backup_folder") or DEFAULT_BACKUP,
+                        CONFIG.get("duplicates_folder") or DEFAULT_DUPES)] + [PREVIEW_DIR.resolve()]
             if p.suffix.lower() not in (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus", ".aac") or not p.is_file() or \
                     not any(p == a or a in p.parents for a in allowed):
                 return self._send(403, {"error": "not allowed"})
@@ -2110,6 +2606,29 @@ class Handler(BaseHTTPRequestHandler):
             pass  # browser stopped / seeked
 
     def do_GET(self):
+        if self.path.startswith("/api/artist-image?"):
+            try:
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1])
+                name = (q.get("name") or [""])[0]
+                p = artist_picture(name) if name else None
+                if not p:
+                    return self._send(404, {})
+                data = p.read_bytes()
+                ctype = ("image/png" if data[:4] == b"\x89PNG" else
+                         "image/webp" if data[:4] == b"RIFF" else "image/jpeg")
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "max-age=86400")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionError):
+                    pass
+            except Exception as exc:
+                print(f"  artist image route: {exc}")
+                self._send(404, {})
+            return
         if self.path == "/api/apps":
             return self._send(200, apps_state())
         if self.path == "/api/artists":
@@ -2184,12 +2703,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/failed":
             return self._send(200, {"count": len(failed_items())})
         if self.path == "/api/jobs":
-            with JOBS_LOCK:
-                jobs = sorted(JOBS.values(), key=lambda j: -j["created"])
+            jobs = []
+            for _ in range(5):   # other threads add jobs without the lock: snapshot, retry if it shifts
+                try:
+                    with JOBS_LOCK:
+                        jobs = sorted(list(JOBS.values()), key=lambda j: -j["created"])
+                    break
+                except RuntimeError:
+                    time.sleep(0.02)
             return self._send(200, jobs)
         self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        origin = self.headers.get("Origin") or ""
+        if origin and origin.rstrip("/") not in (f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"):
+            return self._send(403, {"error": "blocked: another site is talking to the app"})
         try:
             body = self._json()
         except Exception:
@@ -2281,7 +2809,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, CONFIG)
 
         if self.path == "/api/open-folder":
-            p = str(Path(CONFIG["folder"]).expanduser())
+            p = str(app_folder(save_targets()[0]).expanduser())
             Path(p).mkdir(parents=True, exist_ok=True)
             if sys.platform.startswith("win"):
                 os.startfile(p)  # type: ignore[attr-defined]
@@ -2362,7 +2890,6 @@ def start_server():
             JOBS[h["id"]] = {**h, "progress": 0, "title": (h.get("title") or h.get("url")) + "  (from last session)"}
     Path(CONFIG["folder"]).expanduser().mkdir(parents=True, exist_ok=True)
     threading.Thread(target=relocate_old_spares, daemon=True).start()
-    threading.Thread(target=ensure_js_runtime, daemon=True).start()
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
