@@ -30,7 +30,6 @@ HOME = Path.home()
 YTDLP_DIR = Path(os.environ.get("LOCALAPPDATA") or HOME) / "Unreleased Vault" / "yt-dlp"
 if FROZEN and (YTDLP_DIR / "current" / "yt_dlp").is_dir():
     sys.path.insert(0, str(YTDLP_DIR / "current"))
-sys.path.insert(0, str(HERE))
 MODULES = ("deepsearch", "app", "vault", "dupes")  # load order: later ones import earlier ones
 
 
@@ -72,8 +71,9 @@ if FROZEN:
                 sys.modules.pop(_name, None)
             SOURCE_DIR = None
             print("newer app code in", BUILD_SRC, "failed to load; using the packed-in copy\n", _err)
-elif (HERE.parent / "Windows App Build").is_dir():
+elif (HERE.parent / "Windows App Build").is_dir() or (HERE / "Windows App Build").is_dir():
     BUILD_SRC = HERE
+sys.path.insert(0, str(HERE))
 if sys.platform.startswith("win"):
     try:  # own taskbar identity, so Windows shows this app's icon rather than Python's / a cached one
         import ctypes
@@ -91,6 +91,11 @@ HEARTBEAT = int(os.environ.get("SCV_HEARTBEAT", "150"))  # seconds without a pin
 
 # pythonw has no console: send all output to a log file instead
 try:
+    if LOG.is_file() and LOG.stat().st_size > 2_000_000:   # keep the log from growing forever
+        try:
+            os.replace(LOG, LOG.with_suffix(".old.log"))
+        except OSError:
+            pass
     _log = open(LOG, "a", encoding="utf-8", buffering=1)
     sys.stdout = sys.stderr = _log
 except Exception:
@@ -565,7 +570,13 @@ BUILD_LOG = HOME / ".unreleased_vault_build.log"
 
 
 def build_dir():
-    return BUILD_SRC.parent / "Windows App Build" if BUILD_SRC else None
+    """The build kit folder, whether it sits beside the app folder or inside it."""
+    if not BUILD_SRC:
+        return None
+    for cand in (BUILD_SRC.parent / "Windows App Build", BUILD_SRC / "Windows App Build"):
+        if cand.is_dir():
+            return cand
+    return BUILD_SRC.parent / "Windows App Build"
 
 
 def auto_rebuild():
