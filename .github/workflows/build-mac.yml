@@ -166,11 +166,11 @@ jobs:
             --name "Unreleased Vault" `
             --icon icon_vault.ico `
             --paths . `
-            --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes `
+            --hidden-import app --hidden-import vault --hidden-import deepsearch --hidden-import dupes --hidden-import license `
             --collect-all yt_dlp `
             --hidden-import tkinter --hidden-import ssl --hidden-import sqlite3 --hidden-import numpy `
             --add-data "app.py;." --add-data "vault.py;." --add-data "deepsearch.py;." `
-            --add-data "dupes.py;." --add-data "index.html;." --add-data "icon.png;." `
+            --add-data "dupes.py;." --add-data "license.py;." --add-data "index.html;." --add-data "icon.png;." `
             --add-data "icon_small.png;." --add-data "icon_vault.ico;." `
             main.py
           if (-not (Test-Path "dist/Unreleased Vault/Unreleased Vault.exe")) {
