@@ -129,7 +129,7 @@ def _use_system_certificates():
 
 _use_system_certificates()
 
-VERSION = "4.48"
+VERSION = "4.49"
 HOST, PORT = "127.0.0.1", int(os.environ.get("SCV_PORT", "8765"))
 CONFIG_PATH = Path.home() / ".soundcloud_vault.json"
 DEFAULT_FOLDER = str(Path.home() / "Music" / "Spotify Local Files")
@@ -217,6 +217,33 @@ def save_config(cfg):
 
 CONFIG = load_config()
 save_config(CONFIG)  # keep the file in step with settings that were updated on load
+
+
+# ----------------------------------------------------------------------------- license / trial
+import license as licensing
+
+
+def license_gate():
+    try:
+        return licensing.status()
+    except Exception:
+        return {"mode": "licensed"}   # never lock the app because the lock itself broke
+
+
+LICENSE_EXEMPT = ("/api/ping", "/api/license", "/api/config", "/api/diag/source",
+                  "/api/artist-image")
+
+
+def license_locked(path):
+    if path.startswith(LICENSE_EXEMPT):
+        return False
+    st = license_gate()
+    return not (st.get("mode") == "licensed" or st.get("seconds_left", 0) > 0)
+
+
+def license_blocked_answer():
+    return {"error": "Your 2-hour free trial has ended. Enter a license key to keep going.",
+            "buy_url": licensing.GUMROAD_BUY_URL}
 
 
 def blocked_recently(name):
@@ -2606,6 +2633,12 @@ class Handler(BaseHTTPRequestHandler):
             pass  # browser stopped / seeked
 
     def do_GET(self):
+        if self.path == "/api/license":
+            st = license_gate()
+            st["buy_url"] = licensing.GUMROAD_BUY_URL
+            return self._send(200, st)
+        if license_locked(self.path):
+            return self._send(423, license_blocked_answer())
         if self.path.startswith("/api/artist-image?"):
             try:
                 q = urllib.parse.parse_qs(self.path.split("?", 1)[1])
@@ -2722,6 +2755,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self._json()
         except Exception:
             return self._send(400, {"error": "bad json"})
+
+        if self.path == "/api/license/activate":
+            return self._send(200, licensing.activate((body.get("key") or "").strip()))
+        if license_locked(self.path):
+            return self._send(423, license_blocked_answer())
 
         if self.path == "/api/search":
             import vault
