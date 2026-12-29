@@ -394,6 +394,22 @@
   header{padding-left:32px;padding-right:32px}
   @media(max-width:1000px){.folder code{max-width:180px;overflow:hidden;text-overflow:ellipsis;display:inline-block;vertical-align:bottom}}
   @media(max-width:700px){.folder{display:none}.song{grid-template-columns:48px 1fr}.art{width:48px;height:48px}.actions{grid-column:1/-1}main{padding:18px 14px}header{padding:12px 14px}}
+/* trial pill + license gate */
+.trialpill{font-size:11px;color:var(--muted);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:3px 10px;white-space:nowrap}
+#gate{position:fixed;inset:0;z-index:2000;display:none;align-items:center;justify-content:center;background:rgba(7,5,16,.78);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+#gate.on{display:flex}
+.gatecard{width:min(440px,92vw);background:rgba(20,16,38,.92);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:28px;text-align:center;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+.gatecard h2{margin:8px 0 6px;font-size:20px}
+.gatecard p{color:var(--muted);font-size:13px;line-height:1.5;margin:0 0 14px}
+.gatecard .glogo{font-weight:800;font-size:16px;letter-spacing:.4px}
+.gatecard .glogo span{color:#8b6ef5}
+#gateKey{width:100%;box-sizing:border-box;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);border-radius:10px;padding:10px 12px;color:inherit;font-size:13px;text-align:center;letter-spacing:.5px}
+#gateKey:focus{outline:none;border-color:#8b6ef5}
+.gatebtns{display:flex;gap:10px;margin-top:12px}
+.gatebtns button{flex:1;padding:10px;border-radius:10px;border:0;cursor:pointer;font-weight:600;font-size:13px}
+#gateBuy{background:linear-gradient(135deg,#8b6ef5,#ec6eb4);color:#fff}
+.gatebtns .ghost{background:rgba(255,255,255,.08);color:inherit;border:1px solid rgba(255,255,255,.14)}
+#gateErr{color:#ff7b9c;font-size:12px;min-height:16px;margin-top:10px}
 </style>
 </head>
 <body>
@@ -423,6 +439,7 @@
       <span>Duplicates</span></button>
   </nav>
   <div class="apps" id="appBar"></div>
+  <span class="trialpill" id="trialPill" style="display:none"></span>
   <div class="folder">Saving to <code id="folderPath">…</code>
     <button class="ghost" id="openFolder">Open</button>
     <button class="ghost" id="settingsBtn">Settings</button></div>
@@ -518,12 +535,66 @@
   <div class="row" style="justify-content:flex-end"><button class="ghost" id="cancelSettings">Cancel</button><button class="btn" id="saveSettings">Save</button></div>
 </dialog>
 
+<div id="gate">
+  <div class="gatecard">
+    <div class="glogo">Unreleased <span>Vault</span></div>
+    <h2 id="gateTitle">Your free trial has ended</h2>
+    <p>You had 2 hours to try everything &mdash; searching, the Link &rarr; MP3 converter,
+       the Trimmer, Duplicates. Enter your license key to unlock the app for good.</p>
+    <input id="gateKey" placeholder="License key &mdash; looks like UV-XXXXX-XXXXX-XXXXX-XXXXX" autocomplete="off" spellcheck="false">
+    <div class="gatebtns">
+      <button id="gateBuy" onclick="buyLicense()">Get a license</button>
+      <button id="gateAct" class="ghost" onclick="activateKey()">Activate</button>
+    </div>
+    <div id="gateErr"></div>
+  </div>
+</div>
 <script>
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const fmtDur = s => s ? `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,"0")}` : "–";
 const fmtNum = n => n >= 1e6 ? (n/1e6).toFixed(1)+"M" : n >= 1e3 ? (n/1e3).toFixed(1)+"K" : String(n||0);
-const api = (path, body) => fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {}).then(async r => { const j = await r.json(); if(!r.ok) throw new Error(j.error||r.statusText); return j; });
+const api = (path, body) => fetch(path, body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {}).then(async r => { const j = await r.json(); if(!r.ok){ if(r.status === 423) pollLicense(); throw new Error(j.error||r.statusText); } return j; });
+
+// ---- license / trial
+let licState = null;
+async function pollLicense(){
+  try{ licState = await api("/api/license"); }catch(e){ return; }
+  renderLicense();
+}
+function renderLicense(){
+  const pill = document.getElementById("trialPill"), gate = document.getElementById("gate");
+  if(!pill || !gate || !licState) return;
+  document.getElementById("gateBuy").style.display = licState.buy_url ? "" : "none";
+  if(licState.mode === "licensed"){
+    gate.classList.remove("on"); pill.style.display = "none"; return;
+  }
+  const left = licState.seconds_left || 0;
+  if(left > 0){
+    gate.classList.remove("on");
+    const h = Math.floor(left / 3600), m = Math.ceil((left % 3600) / 60);
+    pill.textContent = `Free trial · ${h ? h + "h " : ""}${m}m left`;
+    pill.style.display = "";
+  }else{
+    pill.style.display = "none";
+    gate.classList.add("on");
+    document.getElementById("gateKey").focus();
+  }
+}
+async function activateKey(){
+  const err = document.getElementById("gateErr");
+  err.textContent = "";
+  try{
+    const r = await api("/api/license/activate", {key: document.getElementById("gateKey").value.trim()});
+    if(r.ok){ toast("\u2713 License activated \u2014 thanks for the support!"); pollLicense(); }
+  }catch(e){ err.textContent = e.message; }
+}
+function buyLicense(){
+  if(licState && licState.buy_url) window.open(licState.buy_url, "_blank");
+  else document.getElementById("gateErr").textContent = "The store isn't connected yet \u2014 contact the developer.";
+}
+setInterval(pollLicense, 5000);
+pollLicense();
 
 // player
 // ---- the queue: whatever is listed on screen, in the order it is shown
