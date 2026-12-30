@@ -13,6 +13,7 @@ set -u
 cd "$(dirname "$0")" || exit 1
 HERE="$(pwd -P)"
 SRC="$(cd .. && pwd -P)"
+[ -f "$SRC/app.py" ] || { [ -d "../Unreleased Vault" ] && SRC="$(cd "../Unreleased Vault" && pwd -P)"; }
 OUT="$HERE/output"
 WORK="$HOME/Library/Application Support/Unreleased Vault/build-work"
 APPNAME="Unreleased Vault"
@@ -110,6 +111,21 @@ if [ -n "$VER" ] && [ -f "$PL" ]; then
     || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VER" "$PL" 2>/dev/null
 fi
 
+# --- sign it (stops the "damaged and can't be opened" error) ---------------
+# macOS Sequoia+ refuses to run *downloaded* apps with no signature at all and
+# calls them "damaged". An ad-hoc signature (--sign -) needs no Apple account,
+# costs nothing, and is enough for the app to launch through the normal
+# right-click -> Open flow. The quarantine notice still shows once - that is
+# normal for any app without a paid Apple Developer certificate.
+say "  Signing the app (ad-hoc)..."
+codesign --force --deep --sign - "$APP" 2>&1 | tail -2 || say "  (signing failed - continuing unsigned)"
+# verify the signature actually took
+if codesign --verify --deep "$APP" >/dev/null 2>&1; then
+  say "  Signature OK."
+else
+  say "  (signature did not verify - continuing anyway)"
+fi
+
 # --- hand it over ---------------------------------------------------------
 mkdir -p "$OUT"
 rm -rf "$OUT/$APPNAME.app"
@@ -132,8 +148,8 @@ say "  Done."
 say "    App:  $OUT/$APPNAME.app"
 [ -f "$DMG" ] && say "    DMG:  $DMG"
 say ""
-say "  Note: the app is not signed with an Apple developer certificate, so the"
-say "  first time anyone opens it macOS will say the developer can't be verified."
+say "  Note: the app is signed ad-hoc, but not with a paid Apple certificate, so"
+say "  the first time anyone opens it macOS still asks for confirmation."
 say "  Right-click the app and choose Open, then Open again. Once only."
 say ""
 [ "$QUIET" = "quiet" ] || { printf 'Press return to close.'; read -r _; }
