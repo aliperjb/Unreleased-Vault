@@ -12,17 +12,15 @@
 
 name: Build the apps
 
-# new pushes/tags cancel the runs of older ones, so the queue never clogs up
-# with a dozen stale builds waiting for the same runners
-concurrency:
-  group: build-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
 on:
   push:
-    branches: ["main"]     # every push to main builds, so you can see it works
-    tags: ["v*"]           # tagging a version also publishes a Release
+    tags: ["v*"]           # tagging a version builds it and publishes a Release
   workflow_dispatch:       # or press Run workflow by hand
+
+# NOT triggered by pushes to main: the publisher pushes ~9 files one by one, and
+# each push would queue its own Mac build. Nine Mac jobs fight for the same
+# runners, GitHub cancels Mac jobs still queued after ~15 minutes, and every one
+# of them dies. Tag builds only - one version, one build.
 
 permissions:
   contents: write
