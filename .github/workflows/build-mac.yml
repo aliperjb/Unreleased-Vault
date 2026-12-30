@@ -36,10 +36,6 @@ jobs:
             arch: apple-silicon
             label: Apple Silicon
             optional: false
-          - runner: macos-15-intel
-            arch: intel
-            label: Intel
-            optional: true
 
     steps:
       - name: Get the code
@@ -215,45 +211,3 @@ jobs:
           path: out/*.zip
           if-no-files-found: error
           retention-days: 30
-
-  release:
-    name: Publish the release
-    needs: [build, windows]
-    if: ${{ always() && startsWith(github.ref, 'refs/tags/') }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Collect the disk images
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: "*"
-          merge-multiple: true
-
-      - name: Make sure at least one build succeeded
-        run: |
-          ls -R dist
-          count=$(find dist \( -name '*.dmg' -o -name '*.zip' \) | wc -l)
-          [ "$count" -gt 0 ] || { echo "::error::Every build failed - nothing to release"; exit 1; }
-          echo "Releasing $count file(s)"
-
-      - name: Attach them to the release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.dmg
-            dist/*.zip
-          generate_release_notes: true
-          body: |
-            ### Installing on a Mac
-
-            The app is not signed with an Apple certificate, so macOS asks once before it will open it.
-
-            1. Open the disk image and drag **Unreleased Vault** into Applications.
-            2. Open it. macOS refuses — that is expected. Dismiss the box.
-            3. **System Settings → Privacy & Security**, scroll to the bottom, click **Open Anyway**.
-
-            On macOS Sonoma and older you can right-click the app and choose **Open** instead.
-
-            Pick the download that matches the Mac: `apple-silicon` for M1 and later, `intel` for older Macs.
