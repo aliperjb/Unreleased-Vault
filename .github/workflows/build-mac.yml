@@ -12,6 +12,12 @@
 
 name: Build the apps
 
+# new pushes/tags cancel the runs of older ones, so the queue never clogs up
+# with a dozen stale builds waiting for the same runners
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   push:
     branches: ["main"]     # every push to main builds, so you can see it works
