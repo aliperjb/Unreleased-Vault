@@ -36,9 +36,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            arch: apple-silicon
-            label: Apple Silicon
+          # December capacity note: arm64 Mac runners (macos-15/26) are in a
+          # GitHub-wide shortage - jobs wait ~15 min and get cancelled, for
+          # everyone. Intel Mac runners start instantly, and an Intel-built
+          # app runs fine on Apple Silicon Macs through Rosetta 2. When the
+          # arm64 pool recovers, switch runner back to macos-15.
+          - runner: macos-26-intel
+            arch: intel
+            label: Mac
             optional: false
 
     steps:
